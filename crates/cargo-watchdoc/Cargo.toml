@@ -36,7 +36,6 @@ tower-livereload = "0"
 watchexec = "8.5.0"
 watchexec-events = "6.1.4"
 watchexec-filterer-globset = "8.0.7"
-watchexec-filterer-ignore = "7.0.7"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0"

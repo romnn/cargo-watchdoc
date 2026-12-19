@@ -267,7 +267,6 @@ dependencies = [
  "watchexec",
  "watchexec-events",
  "watchexec-filterer-globset",
- "watchexec-filterer-ignore",
 ]
 
 [[package]]
