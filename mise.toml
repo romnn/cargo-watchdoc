@@ -1,0 +1,29 @@
+[settings]
+lockfile = true
+lockfile_platforms = ["linux-x64", "macos-arm64", "windows-x64"]
+
+[tools]
+# Developer tools
+task = "latest"
+typos = "latest"
+ast-grep = "latest"
+actionlint = "latest"
+"github:romnn/cooldown" = { version = "latest", minimum_release_age = "0" }
+"github:romnn/bumpversion" = { version = "latest", matching = "bumpversion", minimum_release_age = "0" }
+
+# Cargo plugins
+"aqua:nextest-rs/nextest/cargo-nextest" = "latest"
+"github:romnn/cargo-feature-combinations" = { version = "latest", matching = "cargo-fc", minimum_release_age = "0" }
+"aqua:rustsec/rustsec/cargo-audit" = "latest"
+"github:est31/cargo-udeps" = "latest"
+
+# Cross-compilation
+zig = "latest"
+"github:rust-cross/cargo-zigbuild" = "latest"
+
+[tools."github:romnn/ast-grep-rules"]
+version = "latest"
+minimum_release_age = "0"
+# Copies the named packs into .ast-grep/shared on every `mise install` and `mise upgrade`.
+postinstall.when = "always"
+postinstall.run = 'sh "$MISE_TOOL_INSTALL_PATH/install" rust'

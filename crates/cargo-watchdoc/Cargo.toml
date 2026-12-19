@@ -1,0 +1,44 @@
+[package]
+name = "cargo-watchdoc"
+description = "A CLI to generate and serve your `cargo doc` documentation with hot-reloading during development"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords = ["cargo", "watch", "compile", "notify", "docs"]
+categories = ["command-line-utilities", "development-tools"]
+# The crates.io name belongs to the upstream project this fork continues.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+color-eyre = "0"
+axum = "0"
+cargo-config2 = "0"
+cargo_metadata = "0"
+clap = { version = "4", features = ["derive"] }
+ignore-files = "3"
+log = "0"
+opener = "0"
+indoc = "2"
+portpicker = "0"
+stderrlog = "0"
+tokio = "^1.43"
+tower-http = { version = "^0.7.1", features = ["fs"] }
+http-body = "1"
+tower-livereload = "0"
+
+# watchexec
+# Held at 5: watchexec 8 reports file access events and filters them only after they enter its
+# bounded queues, so `cargo doc` reading the sources can crowd out a real save. Move once access
+# events can be excluded where the watcher is set up.
+watchexec = "5"
+watchexec-events = "4"
+watchexec-filterer-globset = "6"
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0"

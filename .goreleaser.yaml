@@ -1,18 +1,56 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 version: 2
+dist: goreleaser-dist
 
-before:
-  hooks:
-    - rustup default stable
-    - cargo install --force --locked cargo-zigbuild
+builds:
+  - id: &bin cargo-watchdoc
+    builder: rust
+    binary: *bin
+    tool: cargo
+    command: zigbuild
+    targets:
+      - x86_64-unknown-linux-musl
+      - aarch64-unknown-linux-musl
+      - x86_64-apple-darwin
+      - aarch64-apple-darwin
+      - x86_64-pc-windows-gnu
+      - aarch64-pc-windows-gnullvm
+    flags: ["--release", "--package=cargo-watchdoc"]
+
+archives:
+  - id: *bin
+    ids: [*bin]
+    formats: ["tar.gz"]
+    name_template: "{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files: [LICENSE-MIT, LICENSE-APACHE]
+    format_overrides:
+      - goos: windows
+        formats: ["zip"]
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  use: github
+  filters:
+    exclude: ["^ci:", "^docs:", "^test:"]
 
 homebrew_casks:
-  - name: &cargo-watchdoc cargo-watchdoc
-    ids:
-      - *cargo-watchdoc
+  - name: *bin
+    ids: [*bin]
     description: "A CLI to generate and serve your `cargo doc` documentation with hot-reloading during development."
     custom_block: |
       os macos: "darwin", linux: "linux"
+
+      postflight_steps do
+        on_macos do
+          if_path_exists "/usr/bin/xattr" do
+            run "/usr/bin/xattr",
+                args:         ["-dr", "com.apple.quarantine", "{{ `{{staged_path}}` }}/cargo-watchdoc"],
+                must_succeed: false
+          end
+        end
+      end
     directory: Casks
     commit_author:
       name: romnn
@@ -24,59 +62,6 @@ homebrew_casks:
       token: "{{ .Env.TAP_GITHUB_TOKEN }}"
       pull_request:
         enabled: false
-    hooks:
-      post:
-        install_steps: |
-          on_macos do
-            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/cargo-watchdoc"]
-          end
-
-builds:
-  - id: *cargo-watchdoc
-    builder: rust
-    binary: *cargo-watchdoc
-    targets:
-      # linux
-      - x86_64-unknown-linux-gnu
-      - aarch64-unknown-linux-gnu
-      # apple
-      - x86_64-apple-darwin
-      - aarch64-apple-darwin
-      # windows
-      - x86_64-pc-windows-gnu
-      - aarch64-pc-windows-gnullvm
-    dir: ./
-    tool: cargo
-    command: zigbuild
-    flags:
-      - "--release"
-      - "--package=cargo-watchdoc"
-      - "--bin=cargo-watchdoc"
-      - "--target-dir=./target" # TODO: can we remove this once rust support is better?
-
-archives:
-  - id: *cargo-watchdoc
-    formats: ["tar.gz"]
-    name_template: "{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    ids:
-      - *cargo-watchdoc
-    files:
-      - LICENSE-MIT
-      - LICENSE-APACHE
-    format_overrides:
-      - goos: windows
-        formats: ["zip"]
-
-checksum:
-  name_template: "checksums.txt"
-
-changelog:
-  use: github
-  filters:
-    exclude:
-      - "^ci:"
-      - "^docs:"
-      - "^test:"
 
 release:
   draft: false

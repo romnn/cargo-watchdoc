@@ -1,5 +1,7 @@
 .DS_Store
-
-/target
-/dist
+/target/
+/.task/
+.cooldown.lock
+goreleaser-dist/
 .intentionally-empty-file.o
+*_compiler_family.o

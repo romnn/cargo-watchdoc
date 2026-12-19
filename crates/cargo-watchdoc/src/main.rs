@@ -1,15 +1,24 @@
+//! Serves the `cargo doc` output on localhost, and rebuilds and reloads it whenever the workspace
+//! changes.
+
+use axum::{Router, routing};
 use axum::{
     body::{self, Body, Bytes, HttpBody},
-    http::{header, HeaderValue},
+    http::{HeaderValue, header},
     response::{Html, IntoResponse, Response},
 };
-use axum::{routing, Router};
 use cargo_metadata::{Metadata, MetadataCommand};
 use clap::{Parser, ValueEnum};
 use color_eyre::eyre;
+use indoc::formatdoc;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::Arc;
+
+// musl's own allocator serializes allocations across threads.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser, Debug)]
 struct Options {
@@ -148,13 +157,11 @@ fn build_app(
     let app = Router::new().fallback_service(
         tower_http::services::ServeDir::new(metadata.target_directory.join("doc"))
             .not_found_service(routing::get(move || async move {
-                Html(unindent::unindent(&format!(
-                    r"
-                        <head>
-                            <meta http-equiv='refresh' content='0; URL={root_addr}'>
-                        </head>
-                    "
-                )))
+                Html(formatdoc! {"
+                    <head>
+                        <meta http-equiv='refresh' content='0; URL={root_addr}'>
+                    </head>
+                "})
             })),
     );
     let app = app.layer(livereload);
@@ -167,9 +174,9 @@ fn build_app(
 }
 
 #[derive(Parser, Debug, Clone)]
-pub struct CargoDocOptions {
+struct CargoDocOptions {
     #[clap(short = 'p', long = "package", help = "cargo workspace package")]
-    pub package: Option<String>,
+    package: Option<String>,
 }
 
 fn package_arg(args: &[String]) -> Option<String> {
@@ -289,7 +296,10 @@ async fn run() -> eyre::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "`--theme` is parsed but not applied yet; `build_app` keeps this injection to re-enable"
+)]
 fn inject_theme_setter(mut response: Response, theme: Theme) -> Response {
     use axum::Error;
     struct InjectBody(body::Body, Option<&'static str>);
