@@ -1,0 +1,42 @@
+[package]
+name = "cargo-watchdoc"
+description = "A CLI to generate and serve your `cargo doc` documentation with hot-reloading during development"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords = ["cargo", "watch", "compile", "notify", "docs"]
+categories = ["command-line-utilities", "development-tools"]
+# The crates.io name belongs to the upstream project this fork continues.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+color-eyre = "0"
+axum = "0"
+cargo-config2 = "0"
+cargo_metadata = "0"
+clap = { version = "4", features = ["derive"] }
+ignore-files = "3"
+log = "0"
+opener = "0"
+indoc = "2"
+portpicker = "0"
+stderrlog = "0"
+tokio = "^1.43"
+tower-http = { version = "^0.6", features = ["fs"] }
+http-body = "1"
+tower-livereload = "0"
+
+# watchexec
+watchexec = "5"
+watchexec-events = "4"
+watchexec-filterer-globset = "6"
+watchexec-filterer-ignore = "5"
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0"

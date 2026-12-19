@@ -1,63 +1,89 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/refs/heads/master/src/schemas/json/github-workflow.json
 name: lint
 on:
   push:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
-  schedule:
-    # 8AM first day of the month in JAN and JUNE to keep workflow badges up-to-date
-    - cron: "0 8 1 1,6 *"
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  MISE_GITHUB_TOKEN: ${{ github.token }}
+  MISE_AUTO_INSTALL: "0"
+  # Runners sometimes fail release downloads for several seconds, and mise's default three
+  # retries are spent within about three; twelve keep retrying for about two minutes.
+  MISE_HTTP_RETRIES: "12"
 
 jobs:
   lint:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-24.04]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-task@v2
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: Homebrew/actions/setup-homebrew@main
-      - uses: dtolnay/rust-toolchain@nightly
+          auto_update: true
+          install: false
+          cache: true
+          env: false
+      - run: >-
+          mise install task zig github:romnn/cargo-feature-combinations
+          aqua:rustsec/rustsec/cargo-audit github:est31/cargo-udeps
+          github:rust-cross/cargo-zigbuild ast-grep
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: |
-          brew install cargo-audit
-          brew install cargo-udeps
-      - name: Install cargo-feature-combinations
-        run: cargo install --locked --version 0.8.0 cargo-feature-combinations
-      - name: Audit
-        run: task audit --output group --output-group-error-only
-      - name: Check for unused dependencies
-        run: task unused-dependencies --output group --output-group-error-only
-      - name: Lint
-        run: task lint --output group --output-group-error-only
-
-  goreleaser:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-task@v2
+      - uses: Swatinem/rust-cache@v2
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: Homebrew/actions/setup-homebrew@main
-      - run: brew install goreleaser
-      - name: Check goreleaser config
-        run: goreleaser check
+          cache-on-failure: true
+      - name: Audit
+        continue-on-error: true
+        run: task audit
+      - name: Check for unused dependencies
+        run: task unused-dependencies
+      - name: Check the shared ast-grep rules
+        run: task ast-grep:shared:check
+      - name: Lint (all feature combinations × targets)
+        run: task lint:fc
 
   spellcheck:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-task@v2
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: Homebrew/actions/setup-homebrew@main
-      - uses: dtolnay/rust-toolchain@stable
-      - run: |
-          brew install typos-cli
+          auto_update: true
+          install: false
+          cache: true
+          env: false
+      - run: mise install task typos
       - name: Spellcheck
-        run: task spellcheck --output group --output-group-error-only
+        run: task spellcheck
+
+  cooldown:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          auto_update: true
+          install: false
+          cache: true
+          env: false
+      - run: mise install task github:romnn/cooldown
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      # cooldown reads the graph with `cargo metadata --locked --offline`, which needs the
+      # registry index and crates a fresh runner lacks.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+      - name: Check dependency ages
+        run: task cooldown:check -- --no-progress

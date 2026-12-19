@@ -3,10 +3,11 @@ current_version = "0.3.10"
 commit = true
 tag = true
 pre_commit_hooks = [
-  # update lockfile with new version
-  "cargo update --offline"
+  # Refresh workspace package versions without updating dependencies.
+  "cargo metadata --offline --format-version 1 >/dev/null"
 ]
 additional_files = [
+  "CHANGELOG.md",
   "Cargo.lock"
 ]
 

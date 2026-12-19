@@ -1,149 +1,229 @@
 version: "3"
+
+vars:
+  ZIGBUILD_IMAGE: ghcr.io/rust-cross/cargo-zigbuild:latest
+  GORELEASER_VERSION: "2.17.0"
+
 tasks:
   default:
     cmds:
       - task: run
 
   run:
-    desc: "run"
+    desc: "run cargo watchdoc on this workspace"
     ignore_error: true
     interactive: true
     cmds:
       - cargo run -- watchdoc {{.CLI_ARGS}}
 
-  build:
-    desc: "build in debug mode"
+  format:
+    desc: "format Rust code"
     cmds:
-      - cargo build --all-targets {{.CLI_ARGS}}
-
-  build:fc:
-    desc: "build in debug mode for all combinations of features"
-    cmds:
-      - cargo fc build --all-targets {{.CLI_ARGS}}
-
-  build:release:
-    desc: "build in release mode"
-    cmds:
-      - cargo build --all-targets --release {{.CLI_ARGS}}
-
-  build:goreleaser:
-    desc: "build in release mode using goreleaser"
-    cmds:
-      # pretter-ignore
-      - >-
-        docker run --rm
-        -v "${PWD}:/workspace"
-        -w /workspace
-        ghcr.io/rust-cross/cargo-zigbuild
-        bash -c './release.sh && goreleaser build --snapshot --clean'
-
-  release:
-    desc: "release using goreleaser"
-    cmds:
-      # pretter-ignore
-      - >-
-        docker run --rm
-        -e "GITHUB_TOKEN=${GITHUB_TOKEN}"
-        -e "TAP_GITHUB_TOKEN=${TAP_GITHUB_TOKEN}"
-        -v "${PWD}:/workspace"
-        -w /workspace
-        ghcr.io/rust-cross/cargo-zigbuild
-        bash -c './release.sh && goreleaser release --clean'
-
-  typos:
-    desc: "check repository for typos"
-    aliases: [spellcheck]
-    cmds:
-      - typos
+      - cargo fmt --all {{.CLI_ARGS}}
 
   check:
-    desc: "check cargo workspace"
-    dir: "{{.ROOT_DIR}}"
+    desc: "check the workspace"
     cmds:
       - cargo check --workspace --all-targets {{.CLI_ARGS}}
 
   check:fc:
-    desc: "check cargo workspace"
-    dir: "{{.ROOT_DIR}}"
+    desc: "check all feature combinations and targets"
     cmds:
-      - cargo fc check --workspace --all-targets {{.CLI_ARGS}}
+      - cargo fc check --all-targets {{.CLI_ARGS}}
 
-  clean:
-    desc: "clean cargo workspace"
+  test:
+    desc: "run tests"
     cmds:
-      - cargo clean {{.CLI_ARGS}}
+      - cargo nextest run -P default --workspace --all-targets --no-tests warn {{.CLI_ARGS}}
 
-  docs:
-    desc: "open documentation preview"
-    env:
-      RUSTDOCFLAGS: "--cfg docsrs"
+  test:fc:
+    desc: "run tests for all native feature combinations"
     cmds:
-      - cargo +nightly run --all-features {{.CLI_ARGS}}
+      - cargo fc nextest run -P default --all-targets --no-tests warn {{.CLI_ARGS}}
 
-  outdated:
-    desc: "check for outdated cargo workspace dependencies"
+  lint:
+    desc: "lint the workspace with clippy and ast-grep"
     cmds:
-      - cargo outdated --workspace --ignore-external-rel --exit-code 1 -v {{.CLI_ARGS}}
+      - cargo lint --workspace --all-features
+      - task: lint:ast
+
+  lint:fc:
+    desc: "lint all feature combinations and targets, then with ast-grep"
+    cmds:
+      - cargo fc lint
+      - task: lint:ast
+
+  lint:fix:
+    desc: "apply automatic lint fixes, then lint with ast-grep"
+    aliases: [fix]
+    cmds:
+      - cargo fixit --workspace --all-features
+      - task: lint:ast
+
+  lint:ast:
+    desc: "lint source structure with ast-grep"
+    cmds:
+      # Without COLORFGBG, ast-grep asks the terminal for its background color and stops listening
+      # after 20 ms; a terminal that answers later leaves the raw reply in the shell's input.
+      - COLORFGBG="${COLORFGBG:-15;0}" ast-grep scan {{.CLI_ARGS}}
+
+  ast-grep:shared:check:
+    desc: "check that .ast-grep/shared holds the rule packs mise.lock pins"
+    cmds:
+      # The tool's postinstall hook rewrites the copy from the locked release.
+      - mise install --locked github:romnn/ast-grep-rules
+      - |
+        set -e
+        status=$(git status --porcelain --untracked-files=all --ignored=matching -- .ast-grep/shared)
+        if [ -n "$status" ]; then
+          echo "$status"
+          echo "commit .ast-grep/shared together with the mise.lock that pins it" >&2
+          exit 1
+        fi
+
+  lint:actions:
+    desc: "lint GitHub Actions workflows"
+    cmds:
+      - actionlint {{.CLI_ARGS}}
+
+  audit:
+    desc: "audit dependencies for vulnerabilities"
+    cmds:
+      - cargo audit {{.CLI_ARGS}}
 
   unused:
-    desc: "check for unused cargo workspace dependencies"
+    desc: "check for unused dependencies"
     aliases: [unused-dependencies]
     cmds:
       - cargo +nightly fc udeps --maximal-features --all-targets {{.CLI_ARGS}}
 
-  audit:
-    desc: "audit cargo workspace dependencies"
+  cooldown:check:
+    desc: "fail if any resolved dependency is younger than the cooldown"
     cmds:
-      - cargo audit {{.CLI_ARGS}}
+      - cooldown check --sync {{.CLI_ARGS}}
 
-  format:
-    desc: "format cargo workspace"
+  outdated:
+    desc: "list outdated deps (incl. new majors): adoptable now vs still in cooldown"
     cmds:
-      - cargo fmt {{.CLI_ARGS}}
+      - cooldown outdated --sync {{.CLI_ARGS}}
 
-  test:
-    desc: "test cargo workspace"
+  outdated:minor:
+    desc: "list outdated deps within the current major only"
     cmds:
-      - cargo test --workspace --all-targets {{.CLI_ARGS}}
+      - cooldown outdated --no-major --sync {{.CLI_ARGS}}
 
-  test:fc:
-    desc: "test cargo workspace for all combinations of features"
+  upgrade:
+    desc: "upgrade all deps incl. cross-major bumps, within the cooldown"
+    aliases: [update]
     cmds:
-      - cargo fc test --workspace --all-targets {{.CLI_ARGS}}
+      - cooldown upgrade --major --sync {{.CLI_ARGS}}
 
-  lint:
-    desc: "lint cargo workspace"
+  upgrade:minor:
+    desc: "upgrade all deps within their current major, within the cooldown"
+    cmds:
+      - cooldown upgrade --no-major --sync {{.CLI_ARGS}}
+
+  upgrade:latest:
+    desc: "upgrade ignoring the cooldown window — use deliberately"
+    prompt:
+      - "DANGER: this bypasses the supply-chain cooldown and adopts brand-new (possibly compromised) releases. Prefer 'task upgrade' / 'task upgrade:minor'. Continue?"
+    cmds:
+      - cooldown upgrade --latest {{.CLI_ARGS}}
+
+  mise:upgrade:
+    desc: "upgrade mise-managed tools and refresh the lockfile"
+    env:
+      # A fresh release is invisible for up to an hour behind mise's remote-versions cache
+      # (fetch_remote_versions_cache = "1h"); upgrading is exactly when the listing must be live.
+      MISE_FETCH_REMOTE_VERSIONS_CACHE: "0s"
+      # mise resolves `latest` for GitHub tools through its hosted version index, which trails a
+      # fresh release even with that cache off.
+      # Asking GitHub directly lets an upgrade adopt a release the moment it is published.
+      MISE_USE_VERSIONS_HOST: "0"
+    cmds:
+      - mise upgrade {{.CLI_ARGS}}
+      - mise lock
+
+  typos:
+    desc: "check spelling"
+    aliases: [spellcheck]
+    cmds:
+      - typos {{.CLI_ARGS}}
+
+  build:
+    desc: "build the workspace"
+    cmds:
+      - cargo build --workspace --all-targets {{.CLI_ARGS}}
+
+  build:release:
+    desc: "build the workspace in release mode"
+    cmds:
+      - cargo build --workspace --all-targets --release {{.CLI_ARGS}}
+
+  goreleaser:
+    internal: true
+    requires:
+      vars: [GORELEASER_ARGS]
+    cmds:
+      # The image ships zig and cargo-zigbuild but not goreleaser, and its Rust lags stable:
+      # rustup installs the current stable over it, and goreleaser adds the release targets.
+      # safe.directory: the bind-mounted repo is owned by another uid.
+      # fix_perms hands the outputs back to the host user only where the container's root is
+      # the host's root, as `0` in the outer column of `uid_map` says; under rootless Docker
+      # or Podman it already is the host user, and a chown would give them to a sub-uid.
+      - >-
+        docker run --rm -e GITHUB_TOKEN -e TAP_GITHUB_TOKEN -e "HOST_UID=$(id -u)" -e
+        "HOST_GID=$(id -g)" {{.DOCKER_ENV}} -v "${PWD}:/workspace" -w /workspace
+        {{.ZIGBUILD_IMAGE}} bash -euo pipefail -c ' fix_perms() { read -r _ outer _
+        </proc/self/uid_map; [ "$outer" = 0 ] || return 0; for d in target goreleaser-dist;
+        do [ -e "$d" ] && chown -R "${HOST_UID}:${HOST_GID}" "$d" || true; done; }; trap
+        fix_perms EXIT; case "$(uname -m)" in x86_64) arch=x86_64 ;; aarch64|arm64)
+        arch=arm64 ;; *) echo "unsupported arch" >&2; exit 1 ;; esac; rustup toolchain
+        install stable --profile minimal --no-self-update; rustup default stable; curl -sSfL
+        "https://github.com/goreleaser/goreleaser/releases/download/v{{.GORELEASER_VERSION}}/goreleaser_Linux_${arch}.tar.gz"
+        | tar -xz -C /usr/local/bin goreleaser; git config --global --add safe.directory
+        "$(pwd)"; goreleaser {{.GORELEASER_ARGS}}'
+
+  build:goreleaser:
+    desc: "cross-build every release target using goreleaser, without release optimizations"
+    cmds:
+      - task: goreleaser
+        vars:
+          GORELEASER_ARGS: "build --snapshot --clean"
+          # The snapshot only proves that every target compiles and links.
+          # LTO with one codegen unit dominates its build time, and `task release` keeps it.
+          DOCKER_ENV: >-
+            -e CARGO_PROFILE_RELEASE_OPT_LEVEL=0
+            -e CARGO_PROFILE_RELEASE_LTO=off
+            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
+
+  release:
+    desc: "release using goreleaser"
+    cmds:
+      - task: goreleaser
+        vars: { GORELEASER_ARGS: "release --clean" }
+
+  clean:
+    desc: "remove all build output: the cargo workspace and goreleaser's dist"
+    dir: "{{.ROOT_DIR}}"
+    cmds:
+      # It also removes goreleaser's output, so an argument meant for cargo, such as `-p` or
+      # `--dry-run`, would fake what that loses. A command, unlike a precondition, also runs
+      # under `--force`.
+      - >-
+        test -z {{shellQuote .CLI_ARGS}} || { echo "clean takes no arguments: run \`cargo clean
+        …\` for less, or \`task --dry clean\` to preview" >&2; exit 1; }
+      - cargo clean
+      # The `dist` directory `.goreleaser.yaml` names.
+      - rm -rf goreleaser-dist
+      - task: clean:build
+
+  clean:build:
+    desc: "remove zigbuild/cc probe garbage object files"
     cmds:
       # prettier-ignore
       - >-
-        cargo clippy
-        --tests --benches --examples --all-features
-        {{.CLI_ARGS}}
-        -- -Dclippy::all -Dclippy::pedantic
-
-  lint:fc:
-    desc: "lint cargo workspace for feature combinations"
-    cmds:
-      # prettier-ignore
-      - >-
-        cargo fc clippy
-        --tests --benches --examples --all-features
-        {{.CLI_ARGS}}
-        -- -Dclippy::all -Dclippy::pedantic
-
-  lint:fix:
-    desc: "lint and fix cargo workspace"
-    aliases: [fix]
-    cmds:
-      # prettier-ignore
-      - >-
-        cargo clippy
-        --fix --allow-dirty --allow-staged
-        --tests --benches --examples --all-features
-        {{.CLI_ARGS}}
-        -- -Dclippy::all -Dclippy::pedantic
-
-  lint:actions:
-    desc: "lint github actions"
-    cmds:
-      - actionlint
+        find .
+        -type f
+        \( -name '.intentionally-empty-file.o' -o -name '*_compiler_family.o' \)
+        -delete
