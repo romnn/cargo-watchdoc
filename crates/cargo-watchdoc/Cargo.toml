@@ -33,9 +33,12 @@ http-body = "1"
 tower-livereload = "0"
 
 # watchexec
-watchexec = "8.5.0"
-watchexec-events = "6.1.4"
-watchexec-filterer-globset = "8.0.7"
+# Held at 5: watchexec 8 reports file access events and filters them only after they enter its
+# bounded queues, so `cargo doc` reading the sources can crowd out a real save. Move once access
+# events can be excluded where the watcher is set up.
+watchexec = "5"
+watchexec-events = "4"
+watchexec-filterer-globset = "6"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0"
