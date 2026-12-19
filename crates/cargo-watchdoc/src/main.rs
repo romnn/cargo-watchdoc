@@ -14,6 +14,8 @@ use indoc::formatdoc;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::Arc;
+use watchexec::{error::RuntimeError, filter::Filterer};
+use watchexec_events::{Event, Priority, Tag, filekind::FileEventKind};
 
 #[derive(Parser, Debug)]
 struct Options {
@@ -117,6 +119,27 @@ async fn globset_filterer(
     .await?;
 
     Ok(filterer)
+}
+
+/// Drops filesystem events that only access a file, then applies the glob and ignore rules.
+///
+/// `cargo doc` opens every source file it documents, so an access must not count as a change, or
+/// each build would start the next one. Writing a file also reports a modification, which passes.
+#[derive(Debug)]
+struct ChangeFilterer(watchexec_filterer_globset::GlobsetFilterer);
+
+impl Filterer for ChangeFilterer {
+    fn check_dir(&self, path: &std::path::Path) -> Result<bool, RuntimeError> {
+        self.0.check_dir(path)
+    }
+
+    fn check_event(&self, event: &Event, priority: Priority) -> Result<bool, RuntimeError> {
+        let access = event
+            .tags
+            .iter()
+            .any(|tag| matches!(tag, Tag::FileEventKind(FileEventKind::Access(_))));
+        Ok(!access && self.0.check_event(event, priority)?)
+    }
 }
 
 fn root_package(open: Option<&str>, metadata: &Metadata) -> Option<String> {
@@ -274,14 +297,10 @@ async fn run() -> eyre::Result<()> {
 
     // and watch all files in the current directory:
     wx.config.pathset([root]);
-    wx.config.filterer(filterer);
+    wx.config.filterer(ChangeFilterer(filterer));
 
     // send an event to start
-    wx.send_event(
-        watchexec_events::Event::default(),
-        watchexec_events::Priority::Urgent,
-    )
-    .await?;
+    wx.send_event(Event::default(), Priority::Urgent).await?;
 
     tokio::select! {
         wx= wx.main() => wx??,
@@ -359,4 +378,48 @@ fn inject_theme_setter(mut response: Response, theme: Theme) -> Response {
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
     run().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChangeFilterer;
+    use std::path::Path;
+    use watchexec::filter::Filterer;
+    use watchexec_events::filekind::{
+        AccessKind, AccessMode, DataChange, FileEventKind, ModifyKind,
+    };
+    use watchexec_events::{Event, FileType, Priority, Tag};
+
+    fn event(root: &Path, kind: FileEventKind) -> Event {
+        Event {
+            tags: vec![
+                Tag::FileEventKind(kind),
+                Tag::Path {
+                    path: root.join("src").join("main.rs"),
+                    file_type: Some(FileType::File),
+                },
+            ],
+            ..Event::default()
+        }
+    }
+
+    /// Opening a source file, as `cargo doc` does on every build, must not start another build.
+    #[test]
+    fn access_is_not_a_change() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let globset = runtime.block_on(super::globset_filterer(root)).unwrap();
+        let filterer = ChangeFilterer(globset);
+
+        let open = event(
+            root,
+            FileEventKind::Access(AccessKind::Open(AccessMode::Any)),
+        );
+        let write = event(
+            root,
+            FileEventKind::Modify(ModifyKind::Data(DataChange::Any)),
+        );
+        assert!(!filterer.check_event(&open, Priority::Normal).unwrap());
+        assert!(filterer.check_event(&write, Priority::Normal).unwrap());
+    }
 }
