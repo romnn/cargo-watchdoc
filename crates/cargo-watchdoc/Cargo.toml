@@ -28,15 +28,15 @@ indoc = "2"
 portpicker = "0"
 stderrlog = "0"
 tokio = "^1.43"
-tower-http = { version = "^0.6", features = ["fs"] }
+tower-http = { version = "^0.7.1", features = ["fs"] }
 http-body = "1"
 tower-livereload = "0"
 
 # watchexec
-watchexec = "5"
-watchexec-events = "4"
-watchexec-filterer-globset = "6"
-watchexec-filterer-ignore = "5"
+watchexec = "8.5.0"
+watchexec-events = "6.1.4"
+watchexec-filterer-globset = "8.0.7"
+watchexec-filterer-ignore = "7.0.7"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0"
