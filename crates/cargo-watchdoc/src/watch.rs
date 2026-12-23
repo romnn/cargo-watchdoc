@@ -4,28 +4,27 @@ use cargo_metadata::{Metadata, camino::Utf8Path};
 use color_eyre::eyre;
 use watchexec_filterer_globset::GlobsetFilterer;
 
-/// Files and directories that editors, tools and version control write anywhere in a workspace.
-const IGNORED_NAMES: &[&str] = &[
+/// Files that editors and tools write anywhere in a workspace.
+const IGNORED_FILES: &[&str] = &[
     // Mac
-    ".DS_Store",
+    "**/.DS_Store",
     // Vim
-    "*.sw?",
-    "*.sw?x",
+    "**/*.sw?",
+    "**/*.sw?x",
     // Emacs
-    "#*#",
-    ".#*",
+    "**/#*#",
+    "**/.#*",
     // Kate
-    ".*.kate-swp",
-    // Version control
-    ".git",
-    ".hg",
-    ".svn",
+    "**/.*.kate-swp",
     // SQLite
-    "*.db",
-    "*.db-*",
+    "**/*.db",
+    "**/*.db-*",
     // Rust
-    "rustc-ice-*.txt",
+    "**/rustc-ice-*.txt",
 ];
+
+/// Directories that version control keeps anywhere in a workspace.
+const IGNORED_DIRECTORIES: &[&str] = &["**/.git", "**/.hg", "**/.svn"];
 
 /// Returns the filterer that passes the events of files the docs can depend on.
 pub async fn filterer(metadata: &Metadata) -> eyre::Result<GlobsetFilterer> {
@@ -40,12 +39,16 @@ pub async fn filterer(metadata: &Metadata) -> eyre::Result<GlobsetFilterer> {
     .flatten()
     .filter_map(|directory| anchored_glob(&metadata.workspace_root, directory));
 
-    let ignores = IGNORED_NAMES
+    let ignored_directories = IGNORED_DIRECTORIES
         .iter()
-        .map(|name| format!("**/{name}"))
+        .map(ToString::to_string)
         .chain(build_output)
         // A glob matches one path, not what lies below it.
-        .flat_map(|glob| [format!("{glob}/**"), glob])
+        .flat_map(|glob| [format!("{glob}/**"), glob]);
+    let ignores = IGNORED_FILES
+        .iter()
+        .map(ToString::to_string)
+        .chain(ignored_directories)
         .map(|glob| (glob, None));
 
     let (project_ignores, _) = ignore_files::from_origin(root).await;
@@ -66,11 +69,18 @@ pub async fn filterer(metadata: &Metadata) -> eyre::Result<GlobsetFilterer> {
 /// Returns the gitignore glob for exactly `directory`, or `None` if it lies outside `root`.
 fn anchored_glob(root: &Utf8Path, directory: &Utf8Path) -> Option<String> {
     let relative = directory.strip_prefix(root).ok()?;
-    // Globs separate directories with `/` on every platform and read `\` as an escape.
-    let relative = relative
-        .as_str()
-        .replace(std::path::MAIN_SEPARATOR_STR, "/");
-    Some(format!("/{relative}"))
+    let mut glob = String::new();
+    for component in relative.components() {
+        glob.push('/');
+        // The name is literal, but a glob gives these characters a meaning.
+        for character in component.as_str().chars() {
+            if matches!(character, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+                glob.push('\\');
+            }
+            glob.push(character);
+        }
+    }
+    Some(glob)
 }
 
 #[cfg(test)]
@@ -133,12 +143,12 @@ mod tests {
     #[tokio::test]
     async fn only_the_configured_target_directory_is_build_output() -> eyre::Result<()> {
         let paths = [
-            "out/docs/doc/crates.js",
+            "out/[docs]/doc/crates.js",
             "src/target/mod.rs",
             "target/notes.md",
         ];
         assert_that!(
-            watched("out/docs", &paths).await?,
+            watched("out/[docs]", &paths).await?,
             elements_are![eq(&"src/target/mod.rs"), eq(&"target/notes.md")]
         );
         Ok(())
@@ -147,15 +157,17 @@ mod tests {
     #[tokio::test]
     async fn version_control_and_editor_files_start_no_build() -> eyre::Result<()> {
         let paths = [
+            ".git",
             ".git/index",
             "vendored/.git/HEAD",
             "src/.lib.rs.swp",
             ".DS_Store",
-            "README.md",
+            "cache.db",
+            "fixtures/example.db/schema.sql",
         ];
         assert_that!(
             watched("target", &paths).await?,
-            elements_are![eq(&"README.md")]
+            elements_are![eq(&"fixtures/example.db/schema.sql")]
         );
         Ok(())
     }
