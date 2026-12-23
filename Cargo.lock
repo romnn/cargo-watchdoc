@@ -249,6 +249,7 @@ dependencies = [
  "cargo_metadata",
  "clap",
  "color-eyre",
+ "dunce",
  "googletest",
  "ignore-files",
  "indoc",

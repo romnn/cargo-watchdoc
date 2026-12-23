@@ -82,7 +82,12 @@ fn get(url: &str) -> eyre::Result<String> {
 fn write_library(directory: &Path, manifest: &str, docs: &str) -> eyre::Result<()> {
     std::fs::create_dir_all(directory.join("src"))?;
     std::fs::write(directory.join("Cargo.toml"), manifest)?;
-    std::fs::write(directory.join("src/lib.rs"), format!("//! {docs}"))?;
+    write_docs(directory, docs)
+}
+
+/// Changes one file only, because each change can start a build of its own.
+fn write_docs(library: &Path, docs: &str) -> eyre::Result<()> {
+    std::fs::write(library.join("src/lib.rs"), format!("//! {docs}"))?;
     Ok(())
 }
 
@@ -114,7 +119,7 @@ fn an_edit_shows_up_in_the_served_docs() -> eyre::Result<()> {
     let current = format!("{address}/_watchdoc/revision");
     assert_that!(get(&current)?, ends_with(revision));
 
-    write_library(project.path(), MANIFEST, "After the edit.")?;
+    write_docs(project.path(), "After the edit.")?;
     watchdoc.wait_for_docs()?;
     assert_that!(get(&docs)?, contains_substring("After the edit."));
     assert_that!(get(&current)?, not(ends_with(revision)));
@@ -134,7 +139,7 @@ fn the_docs_appear_once_a_broken_project_builds() -> eyre::Result<()> {
     assert_that!(page, starts_with("HTTP/1.0 503"));
     assert_that!(page, not(contains_substring("http-equiv")));
 
-    write_library(project.path(), MANIFEST, "Fixed.")?;
+    write_docs(project.path(), "Fixed.")?;
     assert_that!(
         get(&watchdoc.wait_for_docs()?)?,
         contains_substring("Fixed.")
@@ -143,8 +148,8 @@ fn the_docs_appear_once_a_broken_project_builds() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Cargo decides where the docs go: here by a library name, a flag before the package, and a
-/// target directory. The project is not in the directory the command runs in.
+/// Cargo decides where the docs go: here by a library name, a target directory, and a package that
+/// is not the first of the workspace. The command does not run in the project.
 #[test]
 fn the_address_is_where_cargo_wrote_the_docs() -> eyre::Result<()> {
     let workspace = tempfile::tempdir()?;
@@ -153,11 +158,11 @@ fn the_address_is_where_cargo_wrote_the_docs() -> eyre::Result<()> {
         indoc! {r#"
             [workspace]
             resolver = "3"
-            members = ["app", "shared"]
+            members = ["base", "my-app"]
         "#},
     )?;
     write_library(
-        &workspace.path().join("app"),
+        &workspace.path().join("my-app"),
         indoc! {r#"
             [package]
             name = "my-app"
@@ -167,15 +172,15 @@ fn the_address_is_where_cargo_wrote_the_docs() -> eyre::Result<()> {
             name = "renamed"
 
             [dependencies]
-            shared = { path = "../shared" }
+            base = { path = "../base" }
         "#},
         "The app.",
     )?;
     write_library(
-        &workspace.path().join("shared"),
+        &workspace.path().join("base"),
         indoc! {r#"
             [package]
-            name = "shared"
+            name = "base"
             edition = "2024"
         "#},
         "Shared code.",
@@ -192,6 +197,7 @@ fn the_address_is_where_cargo_wrote_the_docs() -> eyre::Result<()> {
             "--manifest-path",
             manifest.to_str().ok_or_eyre("a temporary path in UTF-8")?,
             "--target-dir=out",
+            "--message-format=short",
             "-p",
             "my-app",
         ],

@@ -21,6 +21,7 @@ cargo-config2 = "0"
 cargo_metadata = "0"
 clap = { version = "4", features = ["derive"] }
 color-eyre = "0"
+dunce = "1"
 ignore-files = "3"
 indoc = "2"
 opener = "0"

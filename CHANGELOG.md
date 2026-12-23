@@ -11,8 +11,8 @@
 - **`--open` waits for the docs.** The browser no longer reloads endlessly until the first build
   succeeds, and the docs are still served when no browser can be started.
 - **`--theme` and `--clear` work.** Both were accepted and ignored.
-- **Any number of tabs can be open,** where the sixth never loaded.
-- **Pages are never outdated.** Browsers could show their own copy of a page from before a build.
+- **More than five tabs can be open.** An open page no longer keeps a connection to the server.
+- **Browsers no longer show their own copy of a page from before a build.**
 - **Ctrl-C and new edits take effect during a build,** and large builds no longer print "sending
   into a full channel".
 - **`-- --manifest-path`, `--config`, `--locked`, `--offline` and `--target-dir` apply to the whole

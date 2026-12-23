@@ -23,27 +23,49 @@ struct CrateDocs {
     index: Utf8PathBuf,
 }
 
-/// Returns the values `args` give to `option`, as in `--package foo`, `--package=foo` or `-pfoo`.
-fn option_values<'a>(args: &'a [String], option: &str) -> Vec<&'a str> {
+/// What `args` say about one option.
+struct Split<'a> {
+    values: Vec<&'a str>,
+    /// The arguments that are not about the option.
+    others: Vec<&'a str>,
+}
+
+/// Looks up an option by its `names`, as in `--package foo`, `--package=foo`, `-p foo` or `-pfoo`.
+fn split_option<'a>(args: &'a [String], names: &[&str]) -> Split<'a> {
+    let mut split = Split {
+        values: Vec::new(),
+        others: Vec::new(),
+    };
     let mut args = args.iter().map(String::as_str);
-    let mut values = Vec::new();
     while let Some(arg) = args.next() {
-        if arg == option {
-            values.extend(args.next());
-        } else if let Some(value) = arg.strip_prefix(option) {
-            values.push(value.strip_prefix('=').unwrap_or(value));
+        if names.contains(&arg) {
+            split.values.extend(args.next());
+            continue;
+        }
+        let attached = names.iter().find_map(|name| {
+            let value = arg.strip_prefix(name)?;
+            match value.strip_prefix('=') {
+                Some(value) => Some(value),
+                // Only the value of a short option may follow without a `=`.
+                None => (!name.starts_with("--")).then_some(value),
+            }
+        });
+        match attached {
+            Some(value) => split.values.push(value),
+            None => split.others.push(arg),
         }
     }
-    values
+    split
 }
 
 /// Describes the project that `cargo doc` documents when it is given `args`.
 pub fn metadata(args: &[String]) -> eyre::Result<Metadata> {
     let mut options = Vec::new();
-    for option in ["--manifest-path", "--config"] {
-        for value in option_values(args, option) {
-            options.push(format!("{option}={value}"));
-        }
+    for value in split_option(args, &["--manifest-path", "-m"]).values {
+        options.push(format!("--manifest-path={value}"));
+    }
+    for value in split_option(args, &["--config"]).values {
+        options.push(format!("--config={value}"));
     }
     for flag in ["--locked", "--offline", "--frozen"] {
         if args.iter().any(|arg| arg == flag) {
@@ -54,7 +76,7 @@ pub fn metadata(args: &[String]) -> eyre::Result<Metadata> {
     let mut command = MetadataCommand::new();
     command.other_options(options);
     // `cargo metadata` has no `--target-dir`.
-    if let Some(directory) = option_values(args, "--target-dir").last() {
+    if let Some(directory) = split_option(args, &["--target-dir"]).values.last() {
         command.env("CARGO_TARGET_DIR", directory);
     }
     Ok(command.exec()?)
@@ -68,11 +90,17 @@ pub async fn build(
     metadata: &Metadata,
     open: Option<&str>,
 ) -> eyre::Result<Option<Docs>> {
+    // Reports the written files on stdout, and still prints progress and warnings on stderr.
+    // Cargo accepts no second format, but it can still shorten the warnings.
+    let format = split_option(args, &["--message-format"]);
+    let message_format = if format.values.contains(&"short") {
+        "--message-format=json-render-diagnostics,json-diagnostic-short"
+    } else {
+        "--message-format=json-render-diagnostics"
+    };
     let output = tokio::process::Command::new("cargo")
-        .arg("doc")
-        // Reports the written files on stdout, and still prints progress and warnings on stderr.
-        .arg("--message-format=json-render-diagnostics")
-        .args(args)
+        .args(["doc", message_format])
+        .args(format.others)
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -102,9 +130,8 @@ pub async fn build(
         eprintln!("warning: cargo doc wrote no docs");
         return Ok(None);
     };
-    let mut parents = landing.index.ancestors().skip(1);
-    let crate_directory = parents.next().ok_or_eyre("docs outside a directory")?;
-    let directory = parents.next().ok_or_eyre("docs outside a directory")?;
+    let crate_directory = landing.index.parent().ok_or_eyre("no crate directory")?;
+    let directory = crate_directory.parent().ok_or_eyre("no docs directory")?;
     Ok(Some(Docs {
         directory: directory.to_path_buf(),
         landing_crate: crate_directory
@@ -125,9 +152,10 @@ fn landing_crate<'a>(
     metadata: &Metadata,
     open: Option<&str>,
 ) -> Option<&'a CrateDocs> {
-    let selected = ["--package", "-p"]
-        .into_iter()
-        .find_map(|option| option_values(args, option).first().copied());
+    let selected = split_option(args, &["--package", "-p"])
+        .values
+        .first()
+        .copied();
     let candidates: Vec<&Package> = match open.or(selected) {
         Some(name) => metadata
             .packages
@@ -157,19 +185,33 @@ fn landing_crate<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::option_values;
+    use super::split_option;
     use googletest::prelude::*;
 
     #[test]
-    fn option_values_reads_every_spelling() {
-        let args = ["--no-deps", "-p", "one", "-ptwo", "--package=three", "-p"].map(str::to_string);
+    fn split_option_reads_the_spellings_cargo_accepts() {
+        let args = [
+            "-p",
+            "one",
+            "-ptwo",
+            "--package",
+            "three",
+            "--package=four",
+            // Not an option of cargo.
+            "--packagefive",
+            "--no-deps",
+            // A missing value.
+            "-p",
+        ]
+        .map(str::to_string);
+        let split = split_option(&args, &["--package", "-p"]);
         assert_that!(
-            option_values(&args, "-p"),
-            elements_are![eq(&"one"), eq(&"two")]
+            split.values,
+            elements_are![eq(&"one"), eq(&"two"), eq(&"three"), eq(&"four")]
         );
         assert_that!(
-            option_values(&args, "--package"),
-            elements_are![eq(&"three")]
+            split.others,
+            elements_are![eq(&"--packagefive"), eq(&"--no-deps")]
         );
     }
 }

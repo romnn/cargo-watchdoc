@@ -33,14 +33,21 @@ struct Pages {
 impl Pages {
     async fn answer(&self, uri: Uri) -> eyre::Result<Response> {
         let docs = self.docs.borrow().clone();
-        let script = self.script(docs.as_ref().map_or("", |docs| &docs.revision));
-        let response = match docs {
-            Some(docs) => docs_file(&docs, uri).await?,
+        let response = match &docs {
+            Some(docs) => docs_file(docs, uri).await?,
             None => message(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "There are no docs yet. They show up here once <code>cargo doc</code> succeeds.",
             ),
         };
+        let is_page = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|content_type| content_type.as_bytes().starts_with(b"text/html"));
+        if !is_page {
+            return Ok(response);
+        }
+        let script = self.script(docs.as_ref().map_or("", |docs| &docs.revision));
         add_to_head(response, &script).await
     }
 
@@ -119,15 +126,8 @@ fn message(status: StatusCode, text: &str) -> Response {
     (status, Html(html)).into_response()
 }
 
-/// Adds `script` to the head of `response` if it is a page.
+/// Adds `script` to the head of the page in `response`.
 async fn add_to_head(response: Response, script: &str) -> eyre::Result<Response> {
-    let is_page = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|content_type| content_type.as_bytes().starts_with(b"text/html"));
-    if !is_page {
-        return Ok(response);
-    }
     let (mut parts, body) = response.into_parts();
     let html = body::to_bytes(body, usize::MAX).await?;
     // At the end of the head, it runs after rustdoc sets its theme and before the page shows.

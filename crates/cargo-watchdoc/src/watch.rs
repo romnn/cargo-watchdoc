@@ -2,6 +2,7 @@
 
 use cargo_metadata::{Metadata, camino::Utf8Path};
 use color_eyre::eyre;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use watchexec::Watchexec;
@@ -46,17 +47,17 @@ pub async fn watcher(metadata: &Metadata, changed: Arc<Notify>) -> eyre::Result<
             eyre::Report::new(hook.error)
         );
     });
-    watcher.config.filterer(filterer(metadata).await?);
-    watcher
-        .config
-        .pathset([metadata.workspace_root.as_std_path()]);
+    // On macOS, events name the real path of a file, even below a watched symbolic link.
+    let root = dunce::canonicalize(&metadata.workspace_root)?;
+    watcher.config.filterer(filterer(metadata, &root).await?);
+    watcher.config.pathset([root]);
     Ok(watcher)
 }
 
 /// Returns the filterer that passes the events of files the docs can depend on.
-async fn filterer(metadata: &Metadata) -> eyre::Result<GlobsetFilterer> {
-    let root = metadata.workspace_root.as_std_path();
-
+///
+/// `root` is the real path of the workspace.
+async fn filterer(metadata: &Metadata, root: &Path) -> eyre::Result<GlobsetFilterer> {
     // `cargo doc` writes to these, so watching them would let each build start the next one.
     let build_output = [
         Some(metadata.target_directory.as_path()),
@@ -115,7 +116,7 @@ mod tests {
     use cargo_metadata::MetadataCommand;
     use color_eyre::eyre;
     use googletest::prelude::*;
-    use std::{collections::HashMap, path::Path};
+    use std::collections::HashMap;
     use watchexec::filter::Filterer as _;
     use watchexec_events::{Event, Priority, Tag};
 
@@ -137,11 +138,12 @@ mod tests {
             .current_dir(workspace.path())
             .env("CARGO_TARGET_DIR", target_directory)
             .exec()?;
-        let filterer = super::filterer(&metadata).await?;
+        let root = dunce::canonicalize(&metadata.workspace_root)?;
+        let filterer = super::filterer(&metadata, &root).await?;
 
         let mut watched = Vec::new();
         for path in paths {
-            let absolute = metadata.workspace_root.as_std_path().join(Path::new(path));
+            let absolute = root.join(path);
             let event = Event {
                 tags: vec![Tag::Path {
                     path: absolute,
