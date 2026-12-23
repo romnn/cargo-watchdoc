@@ -254,7 +254,6 @@ dependencies = [
  "ignore-files",
  "indoc",
  "mimalloc",
- "normalize-path",
  "opener",
  "tempfile",
  "tokio",

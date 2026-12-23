@@ -3,9 +3,7 @@
 use cargo_metadata::Metadata;
 use color_eyre::eyre;
 use ignore_files::IgnoreFile;
-use normalize_path::NormalizePath as _;
 use std::collections::{BTreeSet, HashMap};
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -35,38 +33,47 @@ const IGNORED_FILES: &[&str] = &[
 /// Directories that version control keeps anywhere in a project.
 const IGNORED_DIRECTORIES: &[&str] = &["**/.git", "**/.hg", "**/.svn"];
 
-/// A watched directory and the ignore rules for the files in it.
-#[derive(Debug)]
-struct Directory {
-    /// The real path, because macOS reports the files below a symbolic link by theirs.
-    root: PathBuf,
-    filter: GlobsetFilterer,
-}
-
 /// The files the docs can depend on.
+///
+/// A file has one real path but many names, through symbolic links and `..`, and the platform
+/// decides which of them an event carries.
+/// So every path in here is a real one, and a file is looked up by its real path.
 #[derive(Debug)]
 struct Sources {
-    /// A directory comes before those inside it.
-    directories: Vec<Directory>,
+    /// The ignore rules of every project, by its directory.
+    ///
+    /// A project is the workspace or a path dependency.
+    /// A dependency inside another project belongs to that one, unless it is ignored there.
+    projects: HashMap<PathBuf, GlobsetFilterer>,
     /// `cargo doc` writes here, so watching it would let each build start the next one.
     build_output: Vec<PathBuf>,
 }
 
 impl Sources {
-    fn contain(&self, path: &Path, file_type: Option<FileType>) -> Result<bool, RuntimeError> {
+    /// Returns the rules of the innermost project around `path`.
+    fn rules_for(&self, path: &Path) -> Option<&GlobsetFilterer> {
+        path.ancestors()
+            .find_map(|directory| self.projects.get(directory))
+    }
+
+    /// Returns whether the docs can depend on the file that an event calls `name`.
+    fn contain(&self, name: &Path, file_type: Option<FileType>) -> Result<bool, RuntimeError> {
+        let real = real_path(name);
         if self
             .build_output
             .iter()
-            .any(|output| path.starts_with(output))
+            .any(|output| real.starts_with(output))
         {
             return Ok(false);
         }
-        // The innermost directory has the rules for the file.
-        let Some(directory) = self
-            .directories
-            .iter()
-            .rfind(|directory| path.starts_with(&directory.root))
-        else {
+        // A file outside all projects is watched through a symbolic link in one of them.
+        // Only its name tells in which.
+        let path = if self.rules_for(&real).is_some() {
+            &real
+        } else {
+            name
+        };
+        let Some(rules) = self.rules_for(path) else {
             return Ok(false);
         };
         let event = Event {
@@ -76,7 +83,7 @@ impl Sources {
             }],
             metadata: HashMap::new(),
         };
-        directory.filter.check_event(&event, Priority::Normal)
+        rules.check_event(&event, Priority::Normal)
     }
 }
 
@@ -114,73 +121,63 @@ pub async fn watcher(metadata: &Metadata, changed: Arc<Notify>) -> eyre::Result<
         );
     });
     let sources = sources(metadata).await?;
-    config.pathset(
-        sources
-            .directories
-            .iter()
-            .map(|directory| directory.root.clone()),
-    );
+    config.pathset(sources.projects.keys().cloned());
     config.filterer(sources);
     Ok(Watchexec::with_config(config)?)
 }
 
-/// Finds the sources of the workspace and of all path dependencies.
+/// Finds the projects and the build output of the workspace that `metadata` describes.
 async fn sources(metadata: &Metadata) -> eyre::Result<Sources> {
-    let packages = metadata
-        .packages
-        .iter()
-        // Only a package from a registry or a git repository has a source.
-        .filter(|package| package.source.is_none())
-        .filter_map(|package| package.manifest_path.parent());
-    // Sorted, which puts a directory before those inside it.
-    let roots = std::iter::once(metadata.workspace_root.as_path())
-        .chain(packages)
-        .map(dunce::canonicalize)
-        .collect::<std::io::Result<BTreeSet<PathBuf>>>()?;
-
-    let mut build_output = Vec::new();
-    for directory in [
+    let build_output = [
         Some(&metadata.target_directory),
         metadata.build_directory.as_ref(),
     ]
     .into_iter()
     .flatten()
-    {
-        // Cargo keeps the `..` of a configured directory.
-        let directory = directory.as_std_path().normalize();
-        // Linux reports the files below a symbolic link by its path, and macOS by the real one.
-        build_output.push(real_path(&directory)?);
-        build_output.push(directory);
-    }
+    .map(|directory| real_path(directory.as_std_path()))
+    .collect();
 
     let (user_ignores, _) = ignore_files::from_environment(None).await;
+    // The workspace comes first, which makes it a project whatever lies around it.
+    let workspace = dunce::canonicalize(&metadata.workspace_root)?;
+    let workspace_rules = rules(&workspace, &user_ignores).await?;
     let mut sources = Sources {
-        directories: Vec::new(),
+        projects: HashMap::from([(workspace, workspace_rules)]),
         build_output,
     };
-    for root in roots {
-        // The rules of a project apply to the packages inside it as well.
-        // A package that it ignores is a project of its own, such as a vendored checkout.
-        if !sources.contain(&root, Some(FileType::Dir))? {
-            let filter = filter(&root, &user_ignores).await?;
-            sources.directories.push(Directory { root, filter });
+
+    let packages = metadata
+        .packages
+        .iter()
+        // Only a package from a registry or a git repository has a source.
+        .filter(|package| package.source.is_none())
+        .filter_map(|package| package.manifest_path.parent())
+        .map(dunce::canonicalize)
+        // Sorted, which puts a directory before those inside it.
+        .collect::<std::io::Result<BTreeSet<PathBuf>>>()?;
+    for directory in packages {
+        // The project around a package has the rules for it, unless it ignores the package.
+        if !sources.contain(&directory, Some(FileType::Dir))? {
+            let rules = rules(&directory, &user_ignores).await?;
+            sources.projects.insert(directory, rules);
         }
     }
     Ok(sources)
 }
 
-/// Returns the real path of `path`, whose last components may not exist yet.
-fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+/// Returns the real path of `path`, of which only the first components have to exist.
+///
+/// An event can name a file that is gone, and cargo a directory that it has yet to create.
+fn real_path(path: &Path) -> PathBuf {
     match (dunce::canonicalize(path), path.parent(), path.file_name()) {
-        (Err(err), Some(parent), Some(name)) if err.kind() == ErrorKind::NotFound => {
-            Ok(real_path(parent)?.join(name))
-        }
-        (result, _, _) => result,
+        (Ok(real), _, _) => real,
+        (Err(_), Some(parent), Some(name)) => real_path(parent).join(name),
+        (Err(_), _, _) => path.to_path_buf(),
     }
 }
 
-/// Returns the filter with the ignore rules of the project in `root`.
-async fn filter(root: &Path, user_ignores: &[IgnoreFile]) -> eyre::Result<GlobsetFilterer> {
+/// Returns the ignore rules of the project in `directory`.
+async fn rules(directory: &Path, user_ignores: &[IgnoreFile]) -> eyre::Result<GlobsetFilterer> {
     let ignored_directories = IGNORED_DIRECTORIES
         .iter()
         // A glob matches one path, not what lies below it.
@@ -191,10 +188,10 @@ async fn filter(root: &Path, user_ignores: &[IgnoreFile]) -> eyre::Result<Globse
         .chain(ignored_directories)
         .map(|glob| (glob, None));
 
-    let (mut ignore_files, _) = ignore_files::from_origin(root).await;
+    let (mut ignore_files, _) = ignore_files::from_origin(directory).await;
     ignore_files.extend_from_slice(user_ignores);
 
-    Ok(GlobsetFilterer::new(root, [], ignores, [], ignore_files, []).await?)
+    Ok(GlobsetFilterer::new(directory, [], ignores, [], ignore_files, []).await?)
 }
 
 #[cfg(test)]
@@ -202,8 +199,7 @@ mod tests {
     use cargo_metadata::MetadataCommand;
     use color_eyre::eyre;
     use googletest::prelude::*;
-    use indoc::formatdoc;
-    use normalize_path::NormalizePath as _;
+    use indoc::{formatdoc, indoc};
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -236,25 +232,26 @@ mod tests {
         Ok(parent)
     }
 
-    /// Returns those of `paths` whose events start a build of `workspace`.
+    /// Returns those of `names` whose events start a build of the workspace `app` in `parent`.
     ///
-    /// The paths and `target_directory` are relative to the workspace.
+    /// The names are relative to `parent`, and `target_directory` to the workspace.
     async fn watched<'a>(
-        workspace: &Path,
+        parent: &Path,
         target_directory: &str,
-        paths: &[&'a str],
+        names: &[&'a str],
     ) -> eyre::Result<Vec<&'a str>> {
         let metadata = MetadataCommand::new()
-            .current_dir(workspace)
+            .current_dir(parent.join("app"))
             .env("CARGO_TARGET_DIR", target_directory)
             .exec()?;
         let sources = super::sources(&metadata).await?;
-        let workspace = dunce::canonicalize(workspace)?;
+        // An event names a file below the real path of a watched directory.
+        let parent = dunce::canonicalize(parent)?;
 
         let mut watched = Vec::new();
-        for path in paths {
-            if sources.contain(&workspace.join(path).normalize(), None)? {
-                watched.push(*path);
+        for name in names {
+            if sources.contain(&parent.join(name), None)? {
+                watched.push(*name);
             }
         }
         Ok(watched)
@@ -263,23 +260,119 @@ mod tests {
     /// A build that sees its own output as a change would start the next build forever.
     #[tokio::test]
     async fn build_output_starts_no_build() -> eyre::Result<()> {
-        let workspace = tempfile::tempdir()?;
-        write_package(workspace.path(), "demo", "")?;
-        let paths = ["target", "target/doc/demo/index.html", "src/lib.rs"];
+        let parent = tempfile::tempdir()?;
+        write_package(&parent.path().join("app"), "app", "")?;
+        let names = [
+            "app/target",
+            "app/target/doc/app/index.html",
+            "app/src/lib.rs",
+        ];
         assert_that!(
-            watched(workspace.path(), "target", &paths).await?,
-            elements_are![eq(&"src/lib.rs")]
+            watched(parent.path(), "target", &names).await?,
+            elements_are![eq(&"app/src/lib.rs")]
         );
         Ok(())
     }
 
     #[tokio::test]
+    async fn only_the_configured_target_directory_is_build_output() -> eyre::Result<()> {
+        let parent = tempfile::tempdir()?;
+        write_package(&parent.path().join("app"), "app", "")?;
+        let names = [
+            "app/out/docs/doc/crates.js",
+            "app/src/target/mod.rs",
+            "app/target/notes.md",
+        ];
+        assert_that!(
+            watched(parent.path(), "out/docs", &names).await?,
+            elements_are![eq(&"app/src/target/mod.rs"), eq(&"app/target/notes.md")]
+        );
+        Ok(())
+    }
+
+    /// Cargo reports the directory with its `..`, and creates it only with the first build.
+    #[tokio::test]
     async fn build_output_in_a_path_dependency_starts_no_build() -> eyre::Result<()> {
         let parent = app_and_shared()?;
-        let paths = ["../shared/out/doc/crates.js", "../shared/src/lib.rs"];
+        let names = ["shared/out/doc/crates.js", "shared/src/lib.rs"];
         assert_that!(
-            watched(&parent.path().join("app"), "../shared/out", &paths).await?,
-            elements_are![eq(&"../shared/src/lib.rs")]
+            watched(parent.path(), "../shared/out", &names).await?,
+            elements_are![eq(&"shared/src/lib.rs")]
+        );
+        Ok(())
+    }
+
+    /// Linux can report the output by either of its names.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_behind_a_symbolic_link_starts_no_build() -> eyre::Result<()> {
+        let parent = app_and_shared()?;
+        std::fs::create_dir(parent.path().join("shared/cache"))?;
+        std::os::unix::fs::symlink("../shared/cache", parent.path().join("app/out"))?;
+        let names = [
+            "app/out/doc/crates.js",
+            "shared/cache/doc/crates.js",
+            "shared/src/lib.rs",
+        ];
+        assert_that!(
+            watched(parent.path(), "out", &names).await?,
+            elements_are![eq(&"shared/src/lib.rs")]
+        );
+        Ok(())
+    }
+
+    /// The workspace ignores a file name and the directory of one of its two path dependencies,
+    /// which makes that one a project of its own.
+    #[tokio::test]
+    async fn a_project_has_the_rules_for_the_packages_it_does_not_ignore() -> eyre::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let app = parent.path().join("app");
+        write_package(
+            &app,
+            "app",
+            indoc! {r#"
+                inner = { path = "inner" }
+                shared = { path = "vendor/shared" }
+            "#},
+        )?;
+        write_package(&app.join("inner"), "inner", "")?;
+        write_package(&app.join("vendor/shared"), "shared", "")?;
+        std::fs::write(
+            app.join(".gitignore"),
+            indoc! {"
+                /vendor
+                local.rs
+            "},
+        )?;
+
+        let names = [
+            "app/inner/src/local.rs",
+            "app/vendor/notes.md",
+            "app/vendor/shared/src/local.rs",
+        ];
+        assert_that!(
+            watched(parent.path(), "target", &names).await?,
+            elements_are![eq(&"app/vendor/shared/src/local.rs")]
+        );
+        Ok(())
+    }
+
+    /// The library around the workspace ignores a file name.
+    #[tokio::test]
+    async fn the_workspace_is_a_project_whatever_lies_around_it() -> eyre::Result<()> {
+        let parent = tempfile::tempdir()?;
+        write_package(parent.path(), "library", "")?;
+        write_package(
+            &parent.path().join("app"),
+            "app",
+            r#"library = { path = ".." }"#,
+        )?;
+        std::fs::write(parent.path().join(".gitignore"), "local.rs")?;
+
+        let names = ["app/src/local.rs", "src/local.rs"];
+        assert_that!(
+            watched(parent.path(), "target", &names).await?,
+            elements_are![eq(&"app/src/local.rs")]
         );
         Ok(())
     }
@@ -304,85 +397,76 @@ mod tests {
             },
         )?;
 
-        let paths = ["src/local.rs", "../shared/src/local.rs"];
+        let names = ["app/src/local.rs", "shared/src/local.rs"];
         assert_that!(
-            watched(&parent.path().join("app"), "target", &paths).await?,
-            elements_are![eq(&"src/local.rs")]
+            watched(parent.path(), "target", &names).await?,
+            elements_are![eq(&"app/src/local.rs")]
         );
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_package_is_watched_although_the_project_around_it_ignores_it() -> eyre::Result<()> {
-        let workspace = tempfile::tempdir()?;
-        write_package(
-            workspace.path(),
-            "app",
-            r#"shared = { path = "vendor/shared" }"#,
-        )?;
-        write_package(&workspace.path().join("vendor/shared"), "shared", "")?;
-        std::fs::write(workspace.path().join(".gitignore"), "/vendor")?;
-
-        let paths = ["vendor/shared/src/lib.rs", "vendor/notes.md"];
-        assert_that!(
-            watched(workspace.path(), "target", &paths).await?,
-            elements_are![eq(&"vendor/shared/src/lib.rs")]
-        );
-        Ok(())
-    }
-
-    /// Which of its two paths an event names depends on the platform.
+    /// The workspace ignores the link to the dependency, whose files Linux can report through it.
     #[cfg(unix)]
     #[tokio::test]
-    async fn build_output_behind_a_symbolic_link_starts_no_build() -> eyre::Result<()> {
-        let parent = app_and_shared()?;
+    async fn a_file_is_looked_up_by_its_real_path() -> eyre::Result<()> {
+        let parent = tempfile::tempdir()?;
         let app = parent.path().join("app");
-        std::fs::create_dir(parent.path().join("shared/cache"))?;
-        std::os::unix::fs::symlink("../shared/cache", app.join("out"))?;
-        let paths = [
-            "out/doc/crates.js",
-            "../shared/cache/doc/crates.js",
-            "src/lib.rs",
+        write_package(&app, "app", r#"shared = { path = "vendor/shared" }"#)?;
+        write_package(&parent.path().join("shared"), "shared", "")?;
+        std::fs::create_dir(app.join("vendor"))?;
+        std::os::unix::fs::symlink("../../shared", app.join("vendor/shared"))?;
+        std::fs::write(app.join(".gitignore"), "/vendor")?;
+
+        let names = [
+            "app/vendor/shared/src/lib.rs",
+            "shared/src/lib.rs",
+            "app/vendor/notes.md",
         ];
         assert_that!(
-            watched(&app, "../app/out", &paths).await?,
-            elements_are![eq(&"src/lib.rs")]
+            watched(parent.path(), "target", &names).await?,
+            elements_are![
+                eq(&"app/vendor/shared/src/lib.rs"),
+                eq(&"shared/src/lib.rs")
+            ]
         );
         Ok(())
     }
 
+    /// Linux also watches what a symbolic link in a project leads to.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn only_the_configured_target_directory_is_build_output() -> eyre::Result<()> {
-        let workspace = tempfile::tempdir()?;
-        write_package(workspace.path(), "demo", "")?;
-        let paths = [
-            "out/docs/doc/crates.js",
-            "src/target/mod.rs",
-            "target/notes.md",
-        ];
+    async fn a_file_outside_all_projects_is_looked_up_by_its_name() -> eyre::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let app = parent.path().join("app");
+        write_package(&app, "app", "")?;
+        std::fs::create_dir(parent.path().join("elsewhere"))?;
+        std::os::unix::fs::symlink("../../elsewhere", app.join("src/linked"))?;
+        std::fs::write(app.join(".gitignore"), "local.rs")?;
+
+        let names = ["app/src/linked/mod.rs", "app/src/linked/local.rs"];
         assert_that!(
-            watched(workspace.path(), "out/docs", &paths).await?,
-            elements_are![eq(&"src/target/mod.rs"), eq(&"target/notes.md")]
+            watched(parent.path(), "target", &names).await?,
+            elements_are![eq(&"app/src/linked/mod.rs")]
         );
         Ok(())
     }
 
     #[tokio::test]
     async fn version_control_and_editor_files_start_no_build() -> eyre::Result<()> {
-        let workspace = tempfile::tempdir()?;
-        write_package(workspace.path(), "demo", "")?;
-        let paths = [
-            ".git",
-            ".git/index",
-            "vendored/.git/HEAD",
-            "src/.lib.rs.swp",
-            ".DS_Store",
-            "cache.db",
-            "fixtures/example.db/schema.sql",
+        let parent = tempfile::tempdir()?;
+        write_package(&parent.path().join("app"), "app", "")?;
+        let names = [
+            "app/.git",
+            "app/.git/index",
+            "app/vendored/.git/HEAD",
+            "app/src/.lib.rs.swp",
+            "app/.DS_Store",
+            "app/cache.db",
+            "app/fixtures/example.db/schema.sql",
         ];
         assert_that!(
-            watched(workspace.path(), "target", &paths).await?,
-            elements_are![eq(&"fixtures/example.db/schema.sql")]
+            watched(parent.path(), "target", &names).await?,
+            elements_are![eq(&"app/fixtures/example.db/schema.sql")]
         );
         Ok(())
     }
