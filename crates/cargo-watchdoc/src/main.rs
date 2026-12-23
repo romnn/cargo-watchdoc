@@ -15,6 +15,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::Arc;
 
+mod watch;
+
 // musl's own allocator serializes allocations across threads.
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -65,63 +67,6 @@ enum Theme {
     Ayu,
     AutoAyu,
     AutoDark,
-}
-
-async fn globset_filterer(
-    root: &std::path::Path,
-) -> eyre::Result<watchexec_filterer_globset::GlobsetFilterer> {
-    let main_separator = std::path::MAIN_SEPARATOR;
-    let ignores = [
-        // Mac
-        format!("*{main_separator}.DS_Store"),
-        // Vim
-        "*.sw?".into(),
-        "*.sw?x".into(),
-        // Emacs
-        "#*#".into(),
-        ".#*".into(),
-        // Kate
-        ".*.kate-swp".into(),
-        // VCS
-        format!("*{main_separator}.hg{main_separator}**"),
-        format!("*{main_separator}.git{main_separator}**"),
-        format!("*{main_separator}.svn{main_separator}**"),
-        // SQLite
-        "*.db".into(),
-        "*.db-*".into(),
-        format!("*{main_separator}*.db-journal{main_separator}**"),
-        // Rust
-        format!("*{main_separator}target{main_separator}**"),
-        "rustc-ice-*.txt".into(),
-    ];
-    log::debug!("default ignores: {ignores:?}");
-
-    let ignores = ignores.into_iter().map(|p| {
-        (
-            p, // None treats pattern `p` as global
-            None,
-        )
-    });
-    let ignore_files = ignore_files::from_origin(root)
-        .await
-        .0
-        .into_iter()
-        .chain(ignore_files::from_environment(None).await.0);
-
-    let filters = [];
-    let whitelist = [];
-    let extensions = [];
-    let filterer = watchexec_filterer_globset::GlobsetFilterer::new(
-        &root,
-        filters,
-        ignores,
-        whitelist,
-        ignore_files,
-        extensions,
-    )
-    .await?;
-
-    Ok(filterer)
 }
 
 fn root_package(open: Option<&str>, metadata: &Metadata) -> Option<String> {
@@ -275,7 +220,7 @@ async fn run() -> eyre::Result<()> {
     })?;
 
     let root = metadata.workspace_root.as_std_path();
-    let filterer = globset_filterer(root).await?;
+    let filterer = watch::filterer(&metadata).await?;
 
     // and watch all files in the current directory:
     wx.config.pathset([root]);

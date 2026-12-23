@@ -22,7 +22,6 @@ cargo-config2 = "0"
 cargo_metadata = "0"
 clap = { version = "4", features = ["derive"] }
 ignore-files = "3"
-log = "0"
 opener = "0"
 indoc = "2"
 portpicker = "0"
@@ -39,6 +38,10 @@ tower-livereload = "0"
 watchexec = "5"
 watchexec-events = "4"
 watchexec-filterer-globset = "6"
+
+[dev-dependencies]
+googletest = "0"
+tempfile = "3"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0"
