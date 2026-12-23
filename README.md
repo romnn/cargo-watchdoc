@@ -52,8 +52,8 @@ cargo watchdoc -- --no-deps --document-private-items
 cargo watchdoc --theme ayu --clear
 ```
 
-It watches the workspace, without build output and the files your `.gitignore` names. Edits to a path
-dependency outside the workspace are not noticed.
+It watches the workspace and its path dependencies, without build output and the files your
+`.gitignore` names.
 
 ## Acknowledgement
 

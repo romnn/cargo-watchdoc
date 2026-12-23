@@ -33,12 +33,12 @@ tower-http = { version = "^0.7.1", features = ["fs", "set-header"] }
 # bounded queues, so `cargo doc` reading the sources can crowd out a real save. Move once access
 # events can be excluded where the watcher is set up.
 watchexec = "5"
+watchexec-events = "4"
 watchexec-filterer-globset = "6"
 
 [dev-dependencies]
 googletest = "0"
 tempfile = "3"
-watchexec-events = "4"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0"

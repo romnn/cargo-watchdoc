@@ -7,8 +7,8 @@ this file is silent, those still hold.
 ## Layout
 
 The workspace has one crate, `crates/cargo-watchdoc`, a binary that runs as `cargo watchdoc`.
-It rebuilds the docs with `cargo doc` whenever a file in the workspace changes, serves them on
-localhost and reloads the open page after each successful build.
+It rebuilds the docs with `cargo doc` whenever a file in the workspace or one of its path
+dependencies changes, serves them on localhost and reloads the open page after each successful build.
 
 ## Task runner
 

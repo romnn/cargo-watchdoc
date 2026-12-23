@@ -1,5 +1,5 @@
 //! Serves the `cargo doc` output on localhost, and rebuilds and reloads it whenever the workspace
-//! changes.
+//! or one of its path dependencies changes.
 
 use clap::Parser;
 use color_eyre::eyre;
