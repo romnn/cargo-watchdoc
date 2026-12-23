@@ -35,9 +35,10 @@ const IGNORED_DIRECTORIES: &[&str] = &["**/.git", "**/.hg", "**/.svn"];
 
 /// The files the docs can depend on.
 ///
-/// A file has one real path but many names, through symbolic links and `..`, and the platform
+/// A directory has one real path but many names, through symbolic links and `..`, and the platform
 /// decides which of them an event carries.
-/// So every path in here is a real one, and a file is looked up by its real path.
+/// So every path in here is a real one, and a file is looked up below the real path of its
+/// directory.
 #[derive(Debug)]
 struct Sources {
     /// The ignore rules of every project, by its directory.
@@ -58,7 +59,7 @@ impl Sources {
 
     /// Returns whether the docs can depend on the file that an event calls `name`.
     fn contain(&self, name: &Path, file_type: Option<FileType>) -> Result<bool, RuntimeError> {
-        let real = real_path(name);
+        let real = real_entry(name);
         if self
             .build_output
             .iter()
@@ -68,12 +69,10 @@ impl Sources {
         }
         // A file outside all projects is watched through a symbolic link in one of them.
         // Only its name tells in which.
-        let path = if self.rules_for(&real).is_some() {
-            &real
-        } else {
-            name
-        };
-        let Some(rules) = self.rules_for(path) else {
+        let Some((path, rules)) = [real.as_path(), name]
+            .into_iter()
+            .find_map(|path| Some((path, self.rules_for(path)?)))
+        else {
             return Ok(false);
         };
         let event = Event {
@@ -169,10 +168,17 @@ async fn sources(metadata: &Metadata) -> eyre::Result<Sources> {
 ///
 /// An event can name a file that is gone, and cargo a directory that it has yet to create.
 fn real_path(path: &Path) -> PathBuf {
-    match (dunce::canonicalize(path), path.parent(), path.file_name()) {
-        (Ok(real), _, _) => real,
-        (Err(_), Some(parent), Some(name)) => real_path(parent).join(name),
-        (Err(_), _, _) => path.to_path_buf(),
+    dunce::canonicalize(path).unwrap_or_else(|_| real_entry(path))
+}
+
+/// Returns `path` below the real path of its directory.
+///
+/// Unlike [`real_path`], this does not follow `path` itself, because a change of a symbolic link is
+/// not one of its target.
+fn real_entry(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(directory), Some(name)) => real_path(directory).join(name),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -235,7 +241,7 @@ mod tests {
     /// Returns those of `names` whose events start a build of the workspace `app` in `parent`.
     ///
     /// The names are relative to `parent`, and `target_directory` to the workspace.
-    async fn watched<'a>(
+    async fn accepted<'a>(
         parent: &Path,
         target_directory: &str,
         names: &[&'a str],
@@ -248,13 +254,13 @@ mod tests {
         // An event names a file below the real path of a watched directory.
         let parent = dunce::canonicalize(parent)?;
 
-        let mut watched = Vec::new();
+        let mut accepted = Vec::new();
         for name in names {
             if sources.contain(&parent.join(name), None)? {
-                watched.push(*name);
+                accepted.push(*name);
             }
         }
-        Ok(watched)
+        Ok(accepted)
     }
 
     /// A build that sees its own output as a change would start the next build forever.
@@ -263,28 +269,13 @@ mod tests {
         let parent = tempfile::tempdir()?;
         write_package(&parent.path().join("app"), "app", "")?;
         let names = [
-            "app/target",
-            "app/target/doc/app/index.html",
-            "app/src/lib.rs",
-        ];
-        assert_that!(
-            watched(parent.path(), "target", &names).await?,
-            elements_are![eq(&"app/src/lib.rs")]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn only_the_configured_target_directory_is_build_output() -> eyre::Result<()> {
-        let parent = tempfile::tempdir()?;
-        write_package(&parent.path().join("app"), "app", "")?;
-        let names = [
-            "app/out/docs/doc/crates.js",
+            "app/out/[docs]",
+            "app/out/[docs]/doc/crates.js",
             "app/src/target/mod.rs",
             "app/target/notes.md",
         ];
         assert_that!(
-            watched(parent.path(), "out/docs", &names).await?,
+            accepted(parent.path(), "out/[docs]", &names).await?,
             elements_are![eq(&"app/src/target/mod.rs"), eq(&"app/target/notes.md")]
         );
         Ok(())
@@ -296,7 +287,7 @@ mod tests {
         let parent = app_and_shared()?;
         let names = ["shared/out/doc/crates.js", "shared/src/lib.rs"];
         assert_that!(
-            watched(parent.path(), "../shared/out", &names).await?,
+            accepted(parent.path(), "../shared/out", &names).await?,
             elements_are![eq(&"shared/src/lib.rs")]
         );
         Ok(())
@@ -315,7 +306,7 @@ mod tests {
             "shared/src/lib.rs",
         ];
         assert_that!(
-            watched(parent.path(), "out", &names).await?,
+            accepted(parent.path(), "out", &names).await?,
             elements_are![eq(&"shared/src/lib.rs")]
         );
         Ok(())
@@ -351,7 +342,7 @@ mod tests {
             "app/vendor/shared/src/local.rs",
         ];
         assert_that!(
-            watched(parent.path(), "target", &names).await?,
+            accepted(parent.path(), "target", &names).await?,
             elements_are![eq(&"app/vendor/shared/src/local.rs")]
         );
         Ok(())
@@ -371,7 +362,7 @@ mod tests {
 
         let names = ["app/src/local.rs", "src/local.rs"];
         assert_that!(
-            watched(parent.path(), "target", &names).await?,
+            accepted(parent.path(), "target", &names).await?,
             elements_are![eq(&"app/src/local.rs")]
         );
         Ok(())
@@ -399,7 +390,7 @@ mod tests {
 
         let names = ["app/src/local.rs", "shared/src/local.rs"];
         assert_that!(
-            watched(parent.path(), "target", &names).await?,
+            accepted(parent.path(), "target", &names).await?,
             elements_are![eq(&"app/src/local.rs")]
         );
         Ok(())
@@ -423,11 +414,32 @@ mod tests {
             "app/vendor/notes.md",
         ];
         assert_that!(
-            watched(parent.path(), "target", &names).await?,
+            accepted(parent.path(), "target", &names).await?,
             elements_are![
                 eq(&"app/vendor/shared/src/lib.rs"),
                 eq(&"shared/src/lib.rs")
             ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symbolic_link_is_not_its_target() -> eyre::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let app = parent.path().join("app");
+        write_package(&app, "app", "")?;
+        // A source that leads to an ignored file, and build output that leads to the sources.
+        std::fs::write(app.join(".gitignore"), "/local.md")?;
+        std::fs::write(app.join("local.md"), "")?;
+        std::os::unix::fs::symlink("local.md", app.join("README.md"))?;
+        std::fs::create_dir(app.join("target"))?;
+        std::os::unix::fs::symlink("../src", app.join("target/include"))?;
+
+        let names = ["app/README.md", "app/local.md", "app/target/include"];
+        assert_that!(
+            accepted(parent.path(), "target", &names).await?,
+            elements_are![eq(&"app/README.md")]
         );
         Ok(())
     }
@@ -445,7 +457,7 @@ mod tests {
 
         let names = ["app/src/linked/mod.rs", "app/src/linked/local.rs"];
         assert_that!(
-            watched(parent.path(), "target", &names).await?,
+            accepted(parent.path(), "target", &names).await?,
             elements_are![eq(&"app/src/linked/mod.rs")]
         );
         Ok(())
@@ -465,7 +477,7 @@ mod tests {
             "app/fixtures/example.db/schema.sql",
         ];
         assert_that!(
-            watched(parent.path(), "target", &names).await?,
+            accepted(parent.path(), "target", &names).await?,
             elements_are![eq(&"app/fixtures/example.db/schema.sql")]
         );
         Ok(())
