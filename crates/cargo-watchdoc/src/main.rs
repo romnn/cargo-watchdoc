@@ -5,6 +5,7 @@ use clap::Parser;
 use color_eyre::eyre;
 use std::io::IsTerminal as _;
 use std::net::Ipv4Addr;
+use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -18,24 +19,18 @@ mod watch;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The arguments as cargo passes them on, which begin with the subcommand's name.
 #[derive(Parser, Debug)]
+#[command(name = "cargo", bin_name = "cargo")]
+enum Cargo {
+    Watchdoc(Options),
+}
+
+/// Serve the docs of a Rust project, and rebuild them whenever a file changes
+#[derive(clap::Args, Debug)]
+#[command(version)]
 struct Options {
-    #[clap(subcommand)]
-    pub command: Command,
-}
-
-#[derive(clap::Subcommand, Debug)]
-enum Command {
-    /// Watchdoc
-    Watchdoc(WatchdocOptions),
-}
-
-#[derive(Parser, Debug)]
-#[command(bin_name = "cargo", version, about, author)]
-struct WatchdocOptions {
-    /// Opens docs in webbrowser.
-    ///
-    /// The given package is opened, or the root package otherwise.
+    /// Open the docs in the browser, of PACKAGE if given
     #[arg(short, long, value_name = "PACKAGE")]
     #[expect(
         clippy::option_option,
@@ -43,15 +38,15 @@ struct WatchdocOptions {
     )]
     open: Option<Option<String>>,
 
-    /// Clears terminal between runs
+    /// Clear the terminal before every rebuild
     #[arg(short, long)]
     clear: bool,
 
-    /// Forces theme
+    /// Show the docs in this theme, whatever rustdoc's settings say
     #[arg(short, long)]
     theme: Option<serve::Theme>,
 
-    /// Arguments after `--` are passed to `cargo doc`
+    /// Arguments for `cargo doc`, such as `--no-deps` or `-p my-crate`
     #[arg(allow_hyphen_values = true, last = true)]
     cargo_doc_args: Vec<String>,
 }
@@ -78,11 +73,18 @@ fn open_in_browser(url: &str) -> eyre::Result<()> {
 }
 
 #[tokio::main]
-async fn main() -> eyre::Result<()> {
-    let Options {
-        command: Command::Watchdoc(options),
-    } = Options::parse();
+async fn main() -> ExitCode {
+    let Cargo::Watchdoc(options) = Cargo::parse();
+    match run(options).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {}", format!("{err:#}").trim_end());
+            ExitCode::FAILURE
+        }
+    }
+}
 
+async fn run(options: Options) -> eyre::Result<()> {
     let metadata = cargo_doc::metadata(&options.cargo_doc_args)?;
     let listener = bind().await?;
     let address = format!("http://{}", listener.local_addr()?);

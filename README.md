@@ -16,9 +16,10 @@
     /></a>
 </p>
 
-A CLI to generate and serve your `cargo doc` documentation with hot-reloading during development.
+Runs `cargo doc`, serves the docs on localhost, and rebuilds them and reloads the page whenever you
+save a file.
 
-### Installation
+## Install
 
 Pick one:
 
@@ -30,10 +31,34 @@ brew install --cask romnn/tap/cargo-watchdoc
 cargo install --locked --git https://github.com/romnn/cargo-watchdoc.git cargo-watchdoc
 ```
 
-### Usage
+## Usage
 
-Simply run `cargo watchdoc` in your project.
+Run it in your project, and open the docs in the browser once they are built:
 
-#### Acknowledgement
+```bash
+cargo watchdoc --open
+```
+
+The address is `http://127.0.0.1:4153`, or another port when that one is taken.
+
+```bash
+# Open the docs of one crate, such as a dependency
+cargo watchdoc --open serde
+
+# Pass arguments to `cargo doc` after `--`
+cargo watchdoc -- --no-deps --document-private-items
+
+# Show the docs in the ayu theme, and clear the terminal before every rebuild
+cargo watchdoc --theme ayu --clear
+```
+
+It watches the workspace, without build output and the files your `.gitignore` names. Edits to a path
+dependency outside the workspace are not noticed.
+
+## Acknowledgement
 
 This is an updated fork of [`ModProg/cargo-watchdoc`](https://github.com/ModProg/cargo-watchdoc).
+
+## License
+
+MIT OR Apache-2.0
