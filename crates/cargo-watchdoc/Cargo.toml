@@ -16,20 +16,16 @@ publish = false
 workspace = true
 
 [dependencies]
-color-eyre = "0"
 axum = "0"
 cargo-config2 = "0"
 cargo_metadata = "0"
 clap = { version = "4", features = ["derive"] }
+color-eyre = "0"
 ignore-files = "3"
-opener = "0"
 indoc = "2"
-portpicker = "0"
-stderrlog = "0"
-tokio = "^1.43"
-tower-http = { version = "^0.7.1", features = ["fs"] }
-http-body = "1"
-tower-livereload = "0"
+opener = "0"
+tokio = { version = "^1.43", features = ["macros", "net", "process", "rt-multi-thread", "sync"] }
+tower-http = { version = "^0.7.1", features = ["fs", "set-header"] }
 
 # watchexec
 # Held at 5: watchexec 8 reports file access events and filters them only after they enter its

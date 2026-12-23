@@ -1,7 +1,10 @@
-//! Decides which file events lead to a new build.
+//! Watches the files the docs can depend on.
 
 use cargo_metadata::{Metadata, camino::Utf8Path};
 use color_eyre::eyre;
+use std::sync::Arc;
+use tokio::sync::Notify;
+use watchexec::Watchexec;
 use watchexec_filterer_globset::GlobsetFilterer;
 
 /// Files that editors and tools write anywhere in a workspace.
@@ -26,8 +29,32 @@ const IGNORED_FILES: &[&str] = &[
 /// Directories that version control keeps anywhere in a workspace.
 const IGNORED_DIRECTORIES: &[&str] = &["**/.git", "**/.hg", "**/.svn"];
 
+/// Returns the watcher that notifies `changed` of every change and quits on a signal.
+pub async fn watcher(metadata: &Metadata, changed: Arc<Notify>) -> eyre::Result<Arc<Watchexec>> {
+    // Returns at once, because events and signals queue up until it does.
+    let watcher = Watchexec::new(move |mut action| {
+        if action.signals().next().is_some() {
+            action.quit();
+        } else if action.paths().next().is_some() {
+            changed.notify_one();
+        }
+        action
+    })?;
+    watcher.config.on_error(|hook| {
+        eprintln!(
+            "warning: changes may be missed: {:#}",
+            eyre::Report::new(hook.error)
+        );
+    });
+    watcher.config.filterer(filterer(metadata).await?);
+    watcher
+        .config
+        .pathset([metadata.workspace_root.as_std_path()]);
+    Ok(watcher)
+}
+
 /// Returns the filterer that passes the events of files the docs can depend on.
-pub async fn filterer(metadata: &Metadata) -> eyre::Result<GlobsetFilterer> {
+async fn filterer(metadata: &Metadata) -> eyre::Result<GlobsetFilterer> {
     let root = metadata.workspace_root.as_std_path();
 
     // `cargo doc` writes to these, so watching them would let each build start the next one.
