@@ -164,25 +164,18 @@ tasks:
     internal: true
     requires:
       vars: [GORELEASER_ARGS]
+    vars:
+      GIT_DIR:
+        sh: git rev-parse --path-format=absolute --git-common-dir
     cmds:
-      # The image ships zig and cargo-zigbuild but not goreleaser, and its Rust lags stable:
-      # rustup installs the current stable over it, and goreleaser adds the release targets.
-      # safe.directory: the bind-mounted repo is owned by another uid.
-      # fix_perms hands the outputs back to the host user only where the container's root is
-      # the host's root, as `0` in the outer column of `uid_map` says; under rootless Docker
-      # or Podman it already is the host user, and a chown would give them to a sub-uid.
+      # scripts/goreleaser.sh sets up the container and runs goreleaser in it.
+      # The git directory is also mounted at its own path, where a worktree's `.git` points.
       - >-
-        docker run --rm -e GITHUB_TOKEN -e TAP_GITHUB_TOKEN -e "HOST_UID=$(id -u)" -e
-        "HOST_GID=$(id -g)" {{.DOCKER_ENV}} -v "${PWD}:/workspace" -w /workspace
-        {{.ZIGBUILD_IMAGE}} bash -euo pipefail -c ' fix_perms() { read -r _ outer _
-        </proc/self/uid_map; [ "$outer" = 0 ] || return 0; for d in target goreleaser-dist;
-        do [ -e "$d" ] && chown -R "${HOST_UID}:${HOST_GID}" "$d" || true; done; }; trap
-        fix_perms EXIT; case "$(uname -m)" in x86_64) arch=x86_64 ;; aarch64|arm64)
-        arch=arm64 ;; *) echo "unsupported arch" >&2; exit 1 ;; esac; rustup toolchain
-        install stable --profile minimal --no-self-update; rustup default stable; curl -sSfL
-        "https://github.com/goreleaser/goreleaser/releases/download/v{{.GORELEASER_VERSION}}/goreleaser_Linux_${arch}.tar.gz"
-        | tar -xz -C /usr/local/bin goreleaser; git config --global --add safe.directory
-        "$(pwd)"; goreleaser {{.GORELEASER_ARGS}}'
+        docker run --rm -e GITHUB_TOKEN -e TAP_GITHUB_TOKEN
+        -e GORELEASER_VERSION={{.GORELEASER_VERSION}} -e "HOST_UID=$(id -u)"
+        -e "HOST_GID=$(id -g)" {{.DOCKER_ENV}} -v "${PWD}:/workspace"
+        -v "{{.GIT_DIR}}:{{.GIT_DIR}}" -w /workspace {{.ZIGBUILD_IMAGE}}
+        scripts/goreleaser.sh {{.GORELEASER_ARGS}}
 
   build:goreleaser:
     desc: "cross-build every release target using goreleaser, without release optimizations"
