@@ -152,6 +152,47 @@ fn the_docs_appear_once_a_broken_project_builds() -> eyre::Result<()> {
     Ok(())
 }
 
+#[test]
+fn an_edit_of_a_path_dependency_shows_up_in_the_served_docs() -> eyre::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let shared = parent.path().join("shared");
+    write_library(
+        &shared,
+        indoc! {r#"
+            [package]
+            name = "shared"
+            edition = "2024"
+        "#},
+        "Before the edit.",
+    )?;
+    let app = parent.path().join("app");
+    write_library(
+        &app,
+        indoc! {r#"
+            [package]
+            name = "app"
+            edition = "2024"
+
+            [dependencies]
+            shared = { path = "../shared" }
+        "#},
+        "The app.",
+    )?;
+
+    let watchdoc = Watchdoc::start(&app, &[])?;
+    let address = watchdoc.wait_for("Serving docs at:")?;
+    watchdoc.wait_for_docs()?;
+    let docs = format!("{address}/shared/");
+    assert_that!(get(&docs)?, contains_substring("Before the edit."));
+
+    write_docs(&shared, "After the edit.")?;
+    // The first build creates `Cargo.lock`, so another one may finish before the one for the edit.
+    while !get(&docs)?.contains("After the edit.") {
+        watchdoc.wait_for_docs()?;
+    }
+    Ok(())
+}
+
 /// Cargo decides where the docs go: here by a library name, a target directory, and a package that
 /// is not the first of the workspace. The command does not run in the project.
 #[test]

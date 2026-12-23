@@ -10,3 +10,4 @@
   renamed libraries, `-- -p my-crate` and custom target directories, `--theme` and `--clear` take
   effect, a revisited page is no longer an old copy, and more than five tabs can stay open.
 - **`--help`, `--version` and errors describe `cargo watchdoc`** as it is run.
+- **An edit to a path dependency outside the workspace rebuilds the docs.**
