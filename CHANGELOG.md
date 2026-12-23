@@ -6,14 +6,6 @@
   system.
 - **The docs no longer rebuild on their own.** Builds started each other endlessly when `target/`
   was not gitignored, and git commands such as a commit started one.
-- **The address is the one cargo wrote the docs to.** It was a page that does not exist for a
-  renamed library, `-- -p` with a hyphen or after other flags, and a configured target.
-- **`--open` waits for the docs.** The browser no longer reloads endlessly until the first build
-  succeeds, and the docs are still served when no browser can be started.
-- **`--theme` and `--clear` work.** Both were accepted and ignored.
-- **More than five tabs can be open.** An open page no longer keeps a connection to the server.
-- **Browsers no longer show their own copy of a page from before a build.**
-- **A signal stops it during a build,** and large builds no longer print "sending into a full
-  channel".
-- **`-- --manifest-path`, `--locked` and other options that select the project apply to the whole
-  command,** not only to `cargo doc`.
+- **It serves the docs cargo wrote, and opens them once they are built.** The address works for
+  renamed libraries, `-- -p my-crate` and custom target directories, `--theme` and `--clear` take
+  effect, a revisited page is no longer an old copy, and more than five tabs can stay open.

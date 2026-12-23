@@ -118,6 +118,8 @@ pub async fn build(
     let output = tokio::process::Command::new("cargo")
         .args(["doc", "--message-format", message_format])
         .args(forwarded)
+        // Cargo reads its configuration again for every build, while the watcher ignores this one.
+        .env("CARGO_TARGET_DIR", &metadata.target_directory)
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -130,8 +132,14 @@ pub async fn build(
 
     let mut crates = Vec::new();
     for message in Message::parse_stream(output.stdout.as_slice()) {
-        let Message::CompilerArtifact(artifact) = message? else {
-            continue;
+        let artifact = match message? {
+            Message::CompilerArtifact(artifact) => artifact,
+            // Such as the output of `--help`.
+            Message::TextLine(line) => {
+                println!("{line}");
+                continue;
+            }
+            _ => continue,
         };
         for file in artifact.filenames {
             if file.file_name() == Some("index.html") {
@@ -173,18 +181,21 @@ fn landing_crate<'a>(
         .values
         .first()
         .copied();
-    let candidates: Vec<&Package> = match open.or(selected) {
-        Some(name) => metadata
-            .packages
-            .iter()
-            .filter(|package| package.name == name)
-            .collect(),
-        None => metadata
-            .root_package()
-            .into_iter()
-            .chain(metadata.workspace_default_packages())
-            .collect(),
-    };
+    let mut candidates: Vec<&Package> = Vec::new();
+    if let Some(name) = open.or(selected) {
+        candidates.extend(
+            metadata
+                .packages
+                .iter()
+                .filter(|package| package.name == name),
+        );
+    } else {
+        candidates.extend(metadata.root_package());
+        // Cargo reports these since 1.71.
+        if metadata.workspace_default_members.is_available() {
+            candidates.extend(metadata.workspace_default_packages());
+        }
+    }
     // Cargo documents a library before the binaries of its package.
     let landing = candidates.iter().find_map(|package| {
         crates

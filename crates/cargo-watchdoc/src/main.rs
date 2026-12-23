@@ -102,10 +102,11 @@ async fn main() -> eyre::Result<()> {
                 let url = format!("{address}/{}/", docs.landing_crate);
                 publish.send_replace(Some(docs));
                 eprintln!("docs are up to date at {url}");
-                if std::mem::take(&mut open_browser)
-                    && let Err(err) = open_in_browser(&url)
-                {
-                    eprintln!("warning: failed to open a browser: {err:#}");
+                if open_browser {
+                    open_browser = false;
+                    if let Err(err) = open_in_browser(&url) {
+                        eprintln!("warning: failed to open a browser: {err:#}");
+                    }
                 }
             }
 
