@@ -67,7 +67,16 @@ pub fn metadata(args: &[String]) -> eyre::Result<Metadata> {
     for value in split_option(args, &["--config"]).values {
         options.push(format!("--config={value}"));
     }
-    for flag in ["--locked", "--offline", "--frozen"] {
+    for value in split_option(args, &["--features", "-F"]).values {
+        options.push(format!("--features={value}"));
+    }
+    for flag in [
+        "--all-features",
+        "--no-default-features",
+        "--locked",
+        "--offline",
+        "--frozen",
+    ] {
         if args.iter().any(|arg| arg == flag) {
             options.push(flag.to_string());
         }
@@ -90,17 +99,25 @@ pub async fn build(
     metadata: &Metadata,
     open: Option<&str>,
 ) -> eyre::Result<Option<Docs>> {
-    // Reports the written files on stdout, and still prints progress and warnings on stderr.
-    // Cargo accepts no second format, but it can still shorten the warnings.
+    // With this format, cargo reports the written files on stdout, and still prints progress and
+    // warnings on stderr.
+    // It allows no other format beside it, so the ones for people are translated, and cargo itself
+    // rejects the rest.
     let format = split_option(args, &["--message-format"]);
-    let message_format = if format.values.contains(&"short") {
-        "--message-format=json-render-diagnostics,json-diagnostic-short"
-    } else {
-        "--message-format=json-render-diagnostics"
+    let (message_format, forwarded) = match format.values.as_slice() {
+        ["short"] => (
+            "json-render-diagnostics,json-diagnostic-short",
+            format.others,
+        ),
+        ["human"] => ("json-render-diagnostics", format.others),
+        _ => (
+            "json-render-diagnostics",
+            args.iter().map(String::as_str).collect(),
+        ),
     };
     let output = tokio::process::Command::new("cargo")
-        .args(["doc", message_format])
-        .args(format.others)
+        .args(["doc", "--message-format", message_format])
+        .args(forwarded)
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()

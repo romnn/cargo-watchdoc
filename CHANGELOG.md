@@ -13,7 +13,7 @@
 - **`--theme` and `--clear` work.** Both were accepted and ignored.
 - **More than five tabs can be open.** An open page no longer keeps a connection to the server.
 - **Browsers no longer show their own copy of a page from before a build.**
-- **Ctrl-C and new edits take effect during a build,** and large builds no longer print "sending
-  into a full channel".
-- **`-- --manifest-path`, `--config`, `--locked`, `--offline` and `--target-dir` apply to the whole
+- **A signal stops it during a build,** and large builds no longer print "sending into a full
+  channel".
+- **`-- --manifest-path`, `--locked` and other options that select the project apply to the whole
   command,** not only to `cargo doc`.

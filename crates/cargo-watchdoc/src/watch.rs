@@ -5,7 +5,7 @@ use color_eyre::eyre;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Notify;
-use watchexec::Watchexec;
+use watchexec::{Config, Watchexec};
 use watchexec_filterer_globset::GlobsetFilterer;
 
 /// Files that editors and tools write anywhere in a workspace.
@@ -31,17 +31,21 @@ const IGNORED_FILES: &[&str] = &[
 const IGNORED_DIRECTORIES: &[&str] = &["**/.git", "**/.hg", "**/.svn"];
 
 /// Returns the watcher that notifies `changed` of every change and quits on a signal.
-pub async fn watcher(metadata: &Metadata, changed: Arc<Notify>) -> eyre::Result<Arc<Watchexec>> {
+pub async fn watcher(metadata: &Metadata, changed: Arc<Notify>) -> eyre::Result<Watchexec> {
+    let mut config = Config::default();
+    // Events are filtered only after they are queued, and a build writes many files at once.
+    // Without a limit, those cannot crowd out an edit.
+    config.event_channel_size = usize::MAX;
     // Returns at once, because events and signals queue up until it does.
-    let watcher = Watchexec::new(move |mut action| {
+    config.on_action(move |mut action| {
         if action.signals().next().is_some() {
             action.quit();
         } else if action.paths().next().is_some() {
             changed.notify_one();
         }
         action
-    })?;
-    watcher.config.on_error(|hook| {
+    });
+    config.on_error(|hook| {
         eprintln!(
             "warning: changes may be missed: {:#}",
             eyre::Report::new(hook.error)
@@ -49,9 +53,9 @@ pub async fn watcher(metadata: &Metadata, changed: Arc<Notify>) -> eyre::Result<
     });
     // On macOS, events name the real path of a file, even below a watched symbolic link.
     let root = dunce::canonicalize(&metadata.workspace_root)?;
-    watcher.config.filterer(filterer(metadata, &root).await?);
-    watcher.config.pathset([root]);
-    Ok(watcher)
+    config.filterer(filterer(metadata, &root).await?);
+    config.pathset([root]);
+    Ok(Watchexec::with_config(config)?)
 }
 
 /// Returns the filterer that passes the events of files the docs can depend on.
