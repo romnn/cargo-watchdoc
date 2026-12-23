@@ -25,6 +25,8 @@ impl Watchdoc {
             .arg("watchdoc")
             .args(args)
             .current_dir(directory)
+            // CI asks for colors, whose codes would hide how a line starts.
+            .env("CARGO_TERM_COLOR", "never")
             .stderr(Stdio::piped())
             .spawn()?;
         let stderr = process.stderr.take().ok_or_eyre("stderr is piped")?;
@@ -120,8 +122,10 @@ fn an_edit_shows_up_in_the_served_docs() -> eyre::Result<()> {
     assert_that!(get(&current)?, ends_with(revision));
 
     write_docs(project.path(), "After the edit.")?;
-    watchdoc.wait_for_docs()?;
-    assert_that!(get(&docs)?, contains_substring("After the edit."));
+    // The first build creates `Cargo.lock`, so another one may finish before the one for the edit.
+    while !get(&docs)?.contains("After the edit.") {
+        watchdoc.wait_for_docs()?;
+    }
     assert_that!(get(&current)?, not(ends_with(revision)));
     Ok(())
 }
