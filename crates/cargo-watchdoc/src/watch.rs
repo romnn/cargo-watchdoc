@@ -4,7 +4,7 @@ use cargo_metadata::Metadata;
 use color_eyre::eyre::{self, OptionExt as _};
 use globset::{Glob, GlobSet};
 use ignore_files::{IgnoreFile, IgnoreFilesFromOriginArgs, IgnoreFilter};
-use notify::event::{EventKindMask, ModifyKind};
+use notify::event::{CreateKind, EventKindMask, ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ const VERSION_CONTROL: &[&str] = &[".git", ".hg", ".svn"];
 /// Whether the system watches a directory with everything below it at once.
 ///
 /// Elsewhere, such as on Linux, each directory needs a watch of its own.
-const WATCHES_TREES: bool = cfg!(any(windows, target_os = "macos"));
+pub const WATCHES_TREES: bool = cfg!(any(windows, target_os = "macos"));
 
 /// The files the docs can depend on.
 ///
@@ -146,7 +146,10 @@ impl Watcher {
         };
         if event.need_rescan() {
             // The system dropped events, so anything can have changed.
-            self.watch_projects();
+            // A tree is still watched as a whole, while elsewhere new directories may lack a watch.
+            if !WATCHES_TREES {
+                self.watch_projects();
+            }
             return Ok(true);
         }
 
@@ -154,9 +157,14 @@ impl Watcher {
             event.kind,
             EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
         );
+        // Only the event can tell what a path was that is gone.
+        let is_about_directory = matches!(
+            event.kind,
+            EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+        );
         let mut is_change = false;
         for path in &event.paths {
-            let is_directory = path.is_dir();
+            let is_directory = is_about_directory || path.is_dir();
             if !self.sources.contain(path, is_directory) {
                 continue;
             }
@@ -249,7 +257,7 @@ async fn sources(metadata: &Metadata) -> eyre::Result<Sources> {
     for directory in std::iter::once(workspace).chain(packages) {
         // The project around a package has the rules for it, unless it ignores the package.
         if !sources.contain(&directory, true) {
-            let rules = rules(&directory, &user_ignores).await;
+            let rules = rules(&directory, &user_ignores).await?;
             sources.projects.insert(directory, rules);
         }
     }
@@ -277,26 +285,32 @@ fn real_entry(path: &Path) -> PathBuf {
 /// Returns the ignore rules for `project`, which are those of the repository around it.
 ///
 /// A project that its repository ignores has only the rules inside it.
-async fn rules(project: &Path, user_ignores: &[IgnoreFile]) -> IgnoreFilter {
+async fn rules(project: &Path, user_ignores: &[IgnoreFile]) -> std::io::Result<IgnoreFilter> {
     let repository = project.ancestors().find(|directory| {
         VERSION_CONTROL
             .iter()
             .any(|name| directory.join(name).exists())
     });
     if let Some(repository) = repository {
-        let rules = rules_from(repository, project, user_ignores).await;
+        let rules = rules_from(repository, project, user_ignores).await?;
         if !rules.match_path_or_ancestors(project, true).is_ignore() {
-            return rules;
+            return Ok(rules);
         }
     }
     rules_from(project, project, user_ignores).await
 }
 
 /// Reads the ignore files that apply to `project` from the directory `origin` on down.
-async fn rules_from(origin: &Path, project: &Path, user_ignores: &[IgnoreFile]) -> IgnoreFilter {
+async fn rules_from(
+    origin: &Path,
+    project: &Path,
+    user_ignores: &[IgnoreFile],
+) -> std::io::Result<IgnoreFilter> {
     let only = [project];
     let search =
         IgnoreFilesFromOriginArgs::new_unchecked(origin, only, std::iter::empty::<&Path>());
+    // The search compares paths in the form that this gives them, which on Windows is `\\?\C:\…`.
+    let search = search.canonicalise().await?;
     let (ignore_files, _) = ignore_files::from_origin(search).await;
 
     let mut rules = IgnoreFilter::empty(origin);
@@ -307,7 +321,7 @@ async fn rules_from(origin: &Path, project: &Path, user_ignores: &[IgnoreFile]) 
             eprintln!("warning: failed to read {}: {err}", file.path.display());
         }
     }
-    rules
+    Ok(rules)
 }
 
 #[cfg(test)]
@@ -617,6 +631,25 @@ mod tests {
             accepted(parent.path(), "target", &names).await?,
             elements_are![eq(&"app/src/linked/mod.rs")]
         );
+        Ok(())
+    }
+
+    /// The rule is for a directory, and what is gone is none any more.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn deleting_an_ignored_directory_starts_no_build() -> eyre::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let app = parent.path().join("app");
+        write_package(&app, "app", "")?;
+        std::fs::write(app.join(".gitignore"), "generated/")?;
+        std::fs::create_dir(app.join("generated"))?;
+        let metadata = MetadataCommand::new().current_dir(&app).exec()?;
+        let mut watcher = super::Watcher::new(&metadata).await?;
+
+        std::fs::remove_dir(app.join("generated"))?;
+        assert_that!(watcher.next_event_is_change().await?, eq(false));
+        std::fs::remove_dir_all(app.join("src"))?;
+        watcher.changed().await?;
         Ok(())
     }
 

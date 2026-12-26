@@ -5,8 +5,9 @@ use clap::Parser;
 use color_eyre::eyre;
 use std::io::IsTerminal as _;
 use std::net::Ipv4Addr;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{ExitCode, Stdio};
 use tokio::net::TcpListener;
+use tokio::process::Command;
 
 mod cargo_doc;
 mod serve;
@@ -59,31 +60,26 @@ async fn bind() -> std::io::Result<TcpListener> {
 
 /// Opens `url` in the browser that `cargo doc --open` would use.
 fn open_in_browser(url: &str) -> eyre::Result<()> {
-    let launchers = if let Some(browser) = cargo_config2::Config::load()?.doc.browser {
+    let mut browser = if let Some(browser) = cargo_config2::Config::load()?.doc.browser {
         let mut command = Command::new(&browser.path);
-        command.args(&browser.args).arg(url);
-        vec![command]
+        command.args(&browser.args);
+        command
     } else if let Some(browser) = std::env::var_os("BROWSER") {
-        let mut command = Command::new(browser);
-        command.arg(url);
-        vec![command]
+        Command::new(browser)
     } else {
-        open::commands(url)
+        return Ok(open::that_detached(url)?);
     };
-
-    let mut result = Err(eyre::eyre!("found no browser"));
-    for mut launcher in launchers {
-        launcher.stdin(Stdio::null());
-        // The terminal interrupts the process group of this program, which the browser outlives in
-        // one of its own.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut launcher, 0);
-        match launcher.spawn() {
-            Ok(_) => return Ok(()),
-            Err(err) => result = Err(err.into()),
-        }
-    }
-    result
+    browser
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // The terminal interrupts the process group of this program, which the browser outlives in one
+    // of its own.
+    #[cfg(unix)]
+    browser.process_group(0);
+    browser.spawn()?;
+    Ok(())
 }
 
 /// Waits until the user or the system asks the program to quit.

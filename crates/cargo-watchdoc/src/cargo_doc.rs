@@ -1,5 +1,6 @@
 //! Runs `cargo doc` and finds the docs it wrote.
 
+use crate::watch::WATCHES_TREES;
 use cargo_metadata::{Message, Metadata, MetadataCommand, Package, camino::Utf8PathBuf};
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use std::path::Path;
@@ -180,11 +181,20 @@ pub async fn build(
     }))
 }
 
-/// Copies `docs` into a temporary directory in `target_directory`.
+/// Copies `docs` into a temporary directory that no watch covers.
+///
+/// A copy of many files inside a watched directory makes the system drop events, which starts the
+/// next build and so the next copy.
+/// The target directory is the better place elsewhere, since the system may keep its temporary
+/// files in memory.
 fn copy(docs: &Path, target_directory: &Path) -> eyre::Result<TempDir> {
-    let copy = tempfile::Builder::new()
-        .prefix("watchdoc-")
-        .tempdir_in(target_directory)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("watchdoc-");
+    let copy = if WATCHES_TREES {
+        builder.tempdir()?
+    } else {
+        builder.tempdir_in(target_directory)?
+    };
     for entry in WalkDir::new(docs).min_depth(1) {
         let entry = entry?;
         let to = copy.path().join(entry.path().strip_prefix(docs)?);
