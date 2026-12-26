@@ -97,7 +97,7 @@ async fn docs_file(docs: &Docs, uri: Uri) -> eyre::Result<Response> {
     let is_root = uri.path() == "/";
     // Leaves out the request's headers, so that the answer is always the whole file.
     let request = Request::get(uri).body(Body::empty())?;
-    match ServeDir::new(&docs.directory).try_call(request).await {
+    match ServeDir::new(docs.directory.path()).try_call(request).await {
         Ok(response) if response.status() != StatusCode::NOT_FOUND => Ok(response.map(Body::new)),
         Err(err) if !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Err(err.into())

@@ -1,15 +1,22 @@
 //! Runs `cargo doc` and finds the docs it wrote.
 
+use crate::watch::WATCHES_TREES;
 use cargo_metadata::{Message, Metadata, MetadataCommand, Package, camino::Utf8PathBuf};
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
+use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::TempDir;
+use walkdir::WalkDir;
 
 /// The docs of a successful build.
 #[derive(Clone, Debug)]
 pub struct Docs {
     /// Holds one directory per documented crate.
-    pub directory: Utf8PathBuf,
+    ///
+    /// This is a copy, because cargo deletes the docs of a crate before it builds them again.
+    pub directory: Arc<TempDir>,
     /// The crate whose docs open first.
     pub landing_crate: String,
     /// Differs between any two builds, also across restarts, so a page can tell that it is outdated.
@@ -31,12 +38,12 @@ struct Split<'a> {
 }
 
 /// Looks up an option by its `names`, as in `--package foo`, `--package=foo`, `-p foo` or `-pfoo`.
-fn split_option<'a>(args: &'a [String], names: &[&str]) -> Split<'a> {
+fn split_option<'a>(args: &'a [impl AsRef<str>], names: &[&str]) -> Split<'a> {
     let mut split = Split {
         values: Vec::new(),
         others: Vec::new(),
     };
-    let mut args = args.iter().map(String::as_str);
+    let mut args = args.iter().map(AsRef::as_ref);
     while let Some(arg) = args.next() {
         if names.contains(&arg) {
             split.values.extend(args.next());
@@ -103,23 +110,22 @@ pub async fn build(
     // warnings on stderr.
     // It allows no other format beside it, so the ones for people are translated, and cargo itself
     // rejects the rest.
-    let format = split_option(args, &["--message-format"]);
+    let args_beside_target = split_option(args, &["--target-dir"]).others;
+    let format = split_option(&args_beside_target, &["--message-format"]);
     let (message_format, forwarded) = match format.values.as_slice() {
         ["short"] => (
             "json-render-diagnostics,json-diagnostic-short",
             format.others,
         ),
         ["human"] => ("json-render-diagnostics", format.others),
-        _ => (
-            "json-render-diagnostics",
-            args.iter().map(String::as_str).collect(),
-        ),
+        _ => ("json-render-diagnostics", args_beside_target.clone()),
     };
     let output = tokio::process::Command::new("cargo")
         .args(["doc", "--message-format", message_format])
-        .args(forwarded)
         // Cargo reads its configuration again for every build, while the watcher ignores this one.
-        .env("CARGO_TARGET_DIR", &metadata.target_directory)
+        // As a variable, it would also reach a cargo that a build script runs.
+        .args(["--target-dir", metadata.target_directory.as_str()])
+        .args(forwarded)
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -157,8 +163,13 @@ pub async fn build(
     };
     let crate_directory = landing.index.parent().ok_or_eyre("no crate directory")?;
     let directory = crate_directory.parent().ok_or_eyre("no docs directory")?;
+    let copy = tokio::task::spawn_blocking({
+        let directory = directory.to_path_buf();
+        let target_directory = metadata.target_directory.clone();
+        move || copy(directory.as_std_path(), target_directory.as_std_path())
+    });
     Ok(Some(Docs {
-        directory: directory.to_path_buf(),
+        directory: Arc::new(copy.await?.wrap_err("failed to copy the docs")?),
         landing_crate: crate_directory
             .file_name()
             .ok_or_eyre("docs of a crate without a name")?
@@ -168,6 +179,32 @@ pub async fn build(
             .as_nanos()
             .to_string(),
     }))
+}
+
+/// Copies `docs` into a temporary directory that no watch covers.
+///
+/// A copy of many files inside a watched directory makes the system drop events, which starts the
+/// next build and so the next copy.
+/// The target directory is the better place elsewhere, since the system may keep its temporary
+/// files in memory.
+fn copy(docs: &Path, target_directory: &Path) -> eyre::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("watchdoc-");
+    let copy = if WATCHES_TREES {
+        builder.tempdir()?
+    } else {
+        builder.tempdir_in(target_directory)?
+    };
+    for entry in WalkDir::new(docs).min_depth(1) {
+        let entry = entry?;
+        let to = copy.path().join(entry.path().strip_prefix(docs)?);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir(to)?;
+        } else {
+            std::fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(copy)
 }
 
 /// Picks the crate whose docs open first.

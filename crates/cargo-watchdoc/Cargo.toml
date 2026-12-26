@@ -22,23 +22,26 @@ cargo_metadata = "0"
 clap = { version = "4", features = ["derive"] }
 color-eyre = "0"
 dunce = "1"
+globset = "0"
 ignore-files = "3"
 indoc = "2"
-opener = "0"
-tokio = { version = "^1.43", features = ["macros", "net", "process", "rt-multi-thread", "sync"] }
+notify = { version = "9", features = ["tokio"] }
+open = "5"
+tempfile = "3"
+tokio = { version = "^1.43", features = [
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
 tower-http = { version = "^0.7.1", features = ["fs", "set-header"] }
-
-# watchexec
-# Held at 5: watchexec 8 reports file access events and filters them only after they enter its
-# bounded queues, so `cargo doc` reading the sources can crowd out a real save. Move once access
-# events can be excluded where the watcher is set up.
-watchexec = "5"
-watchexec-events = "4"
-watchexec-filterer-globset = "6"
+walkdir = "2"
 
 [dev-dependencies]
 googletest = "0"
-tempfile = "3"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0"

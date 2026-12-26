@@ -21,14 +21,23 @@ struct Watchdoc {
 
 impl Watchdoc {
     fn start(directory: &Path, args: &[&str]) -> eyre::Result<Self> {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_cargo-watchdoc"))
+        Self::spawn(&mut Self::command(directory, args))
+    }
+
+    fn command(directory: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-watchdoc"));
+        command
             .arg("watchdoc")
             .args(args)
             .current_dir(directory)
             // CI asks for colors, whose codes would hide how a line starts.
             .env("CARGO_TERM_COLOR", "never")
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn spawn(command: &mut Command) -> eyre::Result<Self> {
+        let mut process = command.spawn()?;
         let stderr = process.stderr.take().ok_or_eyre("stderr is piped")?;
 
         let (sender, output) = mpsc::channel();
@@ -66,6 +75,15 @@ impl Drop for Watchdoc {
     fn drop(&mut self) {
         self.process.kill().ok();
         self.process.wait().ok();
+    }
+}
+
+#[cfg(unix)]
+fn wait_until(condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + BUILD_TIMEOUT;
+    while !condition() {
+        assert_that!(std::time::Instant::now(), lt(deadline));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -244,5 +262,151 @@ fn the_address_is_where_cargo_wrote_the_docs() -> eyre::Result<()> {
         head,
         contains_substring("data-light='light' data-dark='ayu'")
     );
+    Ok(())
+}
+
+/// The docs of the last successful build stay while the next one runs and when it fails.
+#[test]
+fn a_failed_build_keeps_the_docs() -> eyre::Result<()> {
+    let project = tempfile::tempdir()?;
+    write_library(project.path(), MANIFEST, "It works.")?;
+    let watchdoc = Watchdoc::start(project.path(), &[])?;
+    let docs = watchdoc.wait_for_docs()?;
+
+    std::fs::write(project.path().join("src/lib.rs"), "pub fn broken( {")?;
+    watchdoc.wait_for("files changed")?;
+    watchdoc.wait_for("error: could not document")?;
+    let page = get(&docs)?;
+    assert_that!(page, starts_with("HTTP/1.0 200"));
+    assert_that!(page, contains_substring("It works."));
+
+    write_docs(project.path(), "It works again.")?;
+    watchdoc.wait_for_docs()?;
+    assert_that!(get(&docs)?, contains_substring("It works again."));
+    Ok(())
+}
+
+/// The cargo of a build script has a target directory of its own, not the one that is in use.
+#[test]
+fn a_build_script_can_run_cargo() -> eyre::Result<()> {
+    let project = tempfile::tempdir()?;
+    write_library(project.path(), MANIFEST, "Built with a helper.")?;
+    let helper = project.path().join("helper");
+    write_library(
+        &helper,
+        indoc! {r#"
+            [package]
+            name = "helper"
+            edition = "2024"
+
+            [workspace]
+        "#},
+        "The helper.",
+    )?;
+    let build_script = indoc! {r#"
+        fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let status = std::process::Command::new(std::env::var("CARGO").unwrap())
+                .args(["check", "--manifest-path", "helper/Cargo.toml"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(std::path::Path::new("helper/target").exists());
+        }
+    "#};
+    std::fs::write(project.path().join("build.rs"), build_script)?;
+
+    let watchdoc = Watchdoc::start(project.path(), &[])?;
+    let docs = watchdoc.wait_for_docs()?;
+    assert_that!(get(&docs)?, contains_substring("Built with a helper."));
+    Ok(())
+}
+
+/// An ignored directory is not watched, so it does no harm that it cannot be, and a directory that
+/// is new is watched.
+#[cfg(unix)]
+#[test]
+fn directories_are_watched_unless_they_are_ignored() -> eyre::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = tempfile::tempdir()?;
+    write_library(project.path(), MANIFEST, "Before.")?;
+    std::fs::write(
+        project.path().join(".gitignore"),
+        "/target\nCargo.lock\ndata-*",
+    )?;
+    let data = ["data-1", "data-2", "data-3"].map(|name| project.path().join(name));
+    for directory in &data {
+        std::fs::create_dir(directory)?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o000))?;
+    }
+
+    let watchdoc = Watchdoc::start(project.path(), &[])?;
+    watchdoc.wait_for("Serving docs at:")?;
+    let line = watchdoc.output.recv_timeout(BUILD_TIMEOUT)?;
+    assert_that!(line, not(starts_with("warning: changes may be missed")));
+    let docs = watchdoc.wait_for_docs()?;
+
+    let pages = project.path().join("src/pages");
+    std::fs::create_dir(&pages)?;
+    std::fs::write(pages.join("page.md"), "First.")?;
+    watchdoc.wait_for_docs()?;
+    write_docs(
+        project.path(),
+        "Before.\n#![doc = include_str!(\"pages/page.md\")]",
+    )?;
+    watchdoc.wait_for_docs()?;
+    assert_that!(get(&docs)?, contains_substring("First."));
+    std::fs::write(pages.join("page.md"), "Second.")?;
+    watchdoc.wait_for_docs()?;
+    assert_that!(get(&docs)?, contains_substring("Second."));
+
+    // Lets the temporary directory go.
+    for directory in &data {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Ctrl-C reaches the process group of `cargo watchdoc`, which the browser is not in.
+#[cfg(unix)]
+#[test]
+fn the_browser_outlives_an_interrupt() -> eyre::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let project = tempfile::tempdir()?;
+    write_library(project.path(), MANIFEST, "It works.")?;
+    let browser = project.path().join("browser");
+    let script = indoc! {r#"
+        #!/bin/sh
+        echo "$1" > "$0-started"
+        sleep 2
+        mv "$0-started" "$0-survived"
+    "#};
+    std::fs::write(&browser, script)?;
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700))?;
+
+    let mut command = Watchdoc::command(project.path(), &["--open"]);
+    command.env("BROWSER", &browser).process_group(0);
+    let mut watchdoc = Watchdoc::spawn(&mut command)?;
+    let docs = watchdoc.wait_for_docs()?;
+    let started = project.path().join("browser-started");
+    let survived = project.path().join("browser-survived");
+    wait_until(|| started.exists());
+
+    let group = format!("-{}", watchdoc.process.id());
+    let interrupt = Command::new("kill").args(["-INT", "--", &group]).status()?;
+    assert_that!(interrupt.success(), eq(true));
+    assert_that!(watchdoc.process.wait()?.success(), eq(true));
+    wait_until(|| survived.exists());
+    assert_that!(std::fs::read_to_string(survived)?.trim(), eq(&docs));
+
+    // The copy of the docs is gone.
+    let target = std::fs::read_dir(project.path().join("target"))?;
+    let names = target
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_that!(names, not(contains(starts_with("watchdoc-"))));
     Ok(())
 }
