@@ -5,10 +5,8 @@ use clap::Parser;
 use color_eyre::eyre;
 use std::io::IsTerminal as _;
 use std::net::Ipv4Addr;
-use std::process::ExitCode;
-use std::sync::Arc;
+use std::process::{Command, ExitCode, Stdio};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
 mod cargo_doc;
 mod serve;
@@ -61,16 +59,52 @@ async fn bind() -> std::io::Result<TcpListener> {
 
 /// Opens `url` in the browser that `cargo doc --open` would use.
 fn open_in_browser(url: &str) -> eyre::Result<()> {
-    if let Some(browser) = cargo_config2::Config::load()?.doc.browser {
-        std::process::Command::new(&browser.path)
-            .args(&browser.args)
-            .arg(url)
-            .spawn()?;
+    let launchers = if let Some(browser) = cargo_config2::Config::load()?.doc.browser {
+        let mut command = Command::new(&browser.path);
+        command.args(&browser.args).arg(url);
+        vec![command]
+    } else if let Some(browser) = std::env::var_os("BROWSER") {
+        let mut command = Command::new(browser);
+        command.arg(url);
+        vec![command]
     } else {
-        opener::open_browser(url)?;
+        open::commands(url)
+    };
+
+    let mut result = Err(eyre::eyre!("found no browser"));
+    for mut launcher in launchers {
+        launcher.stdin(Stdio::null());
+        // The terminal interrupts the process group of this program, which the browser outlives in
+        // one of its own.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut launcher, 0);
+        match launcher.spawn() {
+            Ok(_) => return Ok(()),
+            Err(err) => result = Err(err.into()),
+        }
+    }
+    result
+}
+
+/// Waits until the user or the system asks the program to quit.
+///
+/// Quitting in order stops a running `cargo doc` and removes the copy of the docs.
+#[cfg(unix)]
+async fn quit_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+        _ = hangup.recv() => {}
     }
     Ok(())
 }
+
+#[cfg(not(unix))]
+use tokio::signal::ctrl_c as quit_signal;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -90,9 +124,7 @@ async fn run(options: Options) -> eyre::Result<()> {
     let address = format!("http://{}", listener.local_addr()?);
     eprintln!("Serving docs at: {address}");
 
-    // Holds at most one notification, so the changes during a build lead to one more build.
-    let changed = Arc::new(Notify::new());
-    let watcher = watch::watcher(&metadata, Arc::clone(&changed)).await?;
+    let mut watcher = watch::Watcher::new(&metadata).await?;
     let (publish, docs) = tokio::sync::watch::channel(None);
 
     let builds = async {
@@ -112,7 +144,7 @@ async fn run(options: Options) -> eyre::Result<()> {
                 }
             }
 
-            changed.notified().await;
+            watcher.changed().await?;
             if options.clear && std::io::stderr().is_terminal() {
                 // Clears the screen and the scrollback, and moves to the top left.
                 eprint!("\x1b[2J\x1b[3J\x1b[H");
@@ -122,7 +154,7 @@ async fn run(options: Options) -> eyre::Result<()> {
     };
 
     tokio::select! {
-        result = watcher.main() => Ok(result??),
+        result = quit_signal() => Ok(result?),
         result = builds => result,
         result = axum::serve(listener, serve::router(docs, options.theme)) => Ok(result?),
     }

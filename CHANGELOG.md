@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **The docs stay while they are built again and when a build fails.** The pages of the last
+  successful build are served from a copy, since cargo deletes the docs of a crate before it writes
+  them.
+- **Build scripts that run cargo work.** The target directory is passed to `cargo doc` as an option,
+  not as a variable that such a script inherits.
+- **The ignore rules of the repository apply wherever in it the workspace is.** Its `.gitignore`
+  files, `.git/info/exclude` and `core.excludesFile` count for a workspace or path dependency in a
+  subdirectory too.
+- **On Linux, ignored directories are not watched.** They no longer count towards the inotify limit,
+  and a directory that cannot be watched costs only itself.
+- **Ctrl-C leaves the browser open that `--open` started.**
+
 ## v0.3.11
 
 - **The Linux binaries are static musl builds.** They no longer need a compatible glibc on the

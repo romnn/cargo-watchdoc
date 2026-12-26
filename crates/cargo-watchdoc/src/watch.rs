@@ -1,37 +1,43 @@
 //! Watches the files the docs can depend on.
 
 use cargo_metadata::Metadata;
-use color_eyre::eyre;
-use ignore_files::IgnoreFile;
+use color_eyre::eyre::{self, OptionExt as _};
+use globset::{Glob, GlobSet};
+use ignore_files::{IgnoreFile, IgnoreFilesFromOriginArgs, IgnoreFilter};
+use notify::event::{EventKindMask, ModifyKind};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::Notify;
-use watchexec::{Config, Watchexec, error::RuntimeError, filter::Filterer};
-use watchexec_events::{Event, FileType, Priority, Tag};
-use watchexec_filterer_globset::GlobsetFilterer;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use walkdir::WalkDir;
 
-/// Files that editors and tools write anywhere in a project.
-const IGNORED_FILES: &[&str] = &[
+/// The names of files that editors and tools write anywhere in a project.
+const TEMPORARY_FILES: &[&str] = &[
     // Mac
-    "**/.DS_Store",
+    ".DS_Store",
     // Vim
-    "**/*.sw?",
-    "**/*.sw?x",
+    "*.sw?",
+    "*.sw?x",
     // Emacs
-    "**/#*#",
-    "**/.#*",
+    "#*#",
+    ".#*",
     // Kate
-    "**/.*.kate-swp",
+    ".*.kate-swp",
     // SQLite
-    "**/*.db",
-    "**/*.db-*",
+    "*.db",
+    "*.db-*",
     // Rust
-    "**/rustc-ice-*.txt",
+    "rustc-ice-*.txt",
 ];
 
-/// Directories that version control keeps anywhere in a project.
-const IGNORED_DIRECTORIES: &[&str] = &["**/.git", "**/.hg", "**/.svn"];
+/// The directories in which version control keeps a repository.
+const VERSION_CONTROL: &[&str] = &[".git", ".hg", ".svn"];
+
+/// Whether the system watches a directory with everything below it at once.
+///
+/// Elsewhere, such as on Linux, each directory needs a watch of its own.
+const WATCHES_TREES: bool = cfg!(any(windows, target_os = "macos"));
 
 /// The files the docs can depend on.
 ///
@@ -45,84 +51,167 @@ struct Sources {
     ///
     /// A project is the workspace or a path dependency.
     /// A dependency inside another project belongs to that one, unless it is ignored there.
-    projects: HashMap<PathBuf, GlobsetFilterer>,
+    projects: HashMap<PathBuf, IgnoreFilter>,
     /// `cargo doc` writes here, so watching it would let each build start the next one.
     build_output: Vec<PathBuf>,
+    temporary_files: GlobSet,
 }
 
 impl Sources {
-    /// Returns the rules of the innermost project around `path`.
-    fn rules_for(&self, path: &Path) -> Option<&GlobsetFilterer> {
+    /// Returns the innermost project around `path` and its rules.
+    fn project_around<'a>(&'a self, path: &'a Path) -> Option<(&'a Path, &'a IgnoreFilter)> {
         path.ancestors()
-            .find_map(|directory| self.projects.get(directory))
+            .find_map(|directory| Some((directory, self.projects.get(directory)?)))
     }
 
-    /// Returns whether the docs can depend on the file that an event calls `name`.
-    fn contain(&self, name: &Path, file_type: Option<FileType>) -> Result<bool, RuntimeError> {
+    /// Returns whether the docs can depend on the file or directory that goes by `name`.
+    fn contain(&self, name: &Path, is_directory: bool) -> bool {
         let real = real_entry(name);
         if self
             .build_output
             .iter()
             .any(|output| real.starts_with(output))
         {
-            return Ok(false);
+            return false;
         }
         // A file outside all projects is watched through a symbolic link in one of them.
         // Only its name tells in which.
-        let Some((path, rules)) = [real.as_path(), name]
-            .into_iter()
-            .find_map(|path| Some((path, self.rules_for(path)?)))
-        else {
-            return Ok(false);
+        let Some((path, project, rules)) = [real.as_path(), name].into_iter().find_map(|path| {
+            let (project, rules) = self.project_around(path)?;
+            Some((path, project, rules))
+        }) else {
+            return false;
         };
-        let event = Event {
-            tags: vec![Tag::Path {
-                path: path.to_path_buf(),
-                file_type,
-            }],
-            metadata: HashMap::new(),
-        };
-        rules.check_event(&event, Priority::Normal)
+
+        let inside = path.strip_prefix(project).unwrap_or(path);
+        let is_version_control = inside
+            .components()
+            .any(|part| VERSION_CONTROL.iter().any(|name| part.as_os_str() == *name));
+        let is_temporary = !is_directory
+            && path
+                .file_name()
+                .is_some_and(|name| self.temporary_files.is_match(name));
+        !is_version_control
+            && !is_temporary
+            && !rules
+                .match_path_or_ancestors(path, is_directory)
+                .is_ignore()
     }
 }
 
-impl Filterer for Sources {
-    fn check_event(&self, event: &Event, _priority: Priority) -> Result<bool, RuntimeError> {
-        for (path, file_type) in event.paths() {
-            if self.contain(path, file_type.copied())? {
-                return Ok(true);
+/// Watches every directory with files that the docs can depend on.
+pub struct Watcher {
+    sources: Sources,
+    backend: RecommendedWatcher,
+    events: mpsc::UnboundedReceiver<notify::Result<Event>>,
+}
+
+impl Watcher {
+    /// Starts to watch the workspace that `metadata` describes and its path dependencies.
+    pub async fn new(metadata: &Metadata) -> eyre::Result<Self> {
+        let (sender, events) = mpsc::unbounded_channel();
+        // Without the reads of every source by `cargo doc`.
+        let config = notify::Config::default().with_event_kinds(EventKindMask::CORE);
+        let mut watcher = Self {
+            sources: sources(metadata).await?,
+            backend: RecommendedWatcher::new(sender, config)?,
+            events,
+        };
+        watcher.watch_projects();
+        Ok(watcher)
+    }
+
+    /// Waits until a source has changed since the last call.
+    pub async fn changed(&mut self) -> eyre::Result<()> {
+        while !self.next_event_is_change().await? {}
+        // Saving takes an editor several steps, which are one change.
+        let rest = async {
+            loop {
+                self.next_event_is_change().await?;
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(50), rest)
+            .await
+            .unwrap_or(Ok(()))
+    }
+
+    async fn next_event_is_change(&mut self) -> eyre::Result<bool> {
+        let event = self.events.recv().await.ok_or_eyre("the watcher quit")?;
+        let event = match event {
+            Ok(event) => event,
+            Err(err) => {
+                warn(&err);
+                return Ok(false);
+            }
+        };
+        if event.need_rescan() {
+            // The system dropped events, so anything can have changed.
+            self.watch_projects();
+            return Ok(true);
+        }
+
+        let can_add_directory = matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+        );
+        let mut is_change = false;
+        for path in &event.paths {
+            let is_directory = path.is_dir();
+            if !self.sources.contain(path, is_directory) {
+                continue;
+            }
+            is_change = true;
+            if is_directory && can_add_directory && !WATCHES_TREES {
+                self.watch(path);
             }
         }
-        // An event without a path is not about a file, such as a signal.
-        Ok(event.paths().next().is_none())
+        Ok(is_change)
+    }
+
+    fn watch_projects(&mut self) {
+        let projects: Vec<PathBuf> = self.sources.projects.keys().cloned().collect();
+        for project in projects {
+            self.watch(&project);
+        }
+    }
+
+    /// Watches `directory` and what lies below it, except for what is ignored.
+    fn watch(&mut self, directory: &Path) {
+        if WATCHES_TREES {
+            if let Err(err) = self.backend.watch(directory, RecursiveMode::Recursive) {
+                warn(&err);
+            }
+            return;
+        }
+        let mut entries = WalkDir::new(directory).follow_links(true).into_iter();
+        while let Some(entry) = entries.next() {
+            // Such as a link that leads nowhere.
+            // A directory that cannot be read has failed to be watched before.
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_dir() {
+                continue;
+            }
+            if !self.sources.contain(entry.path(), true) {
+                entries.skip_current_dir();
+                continue;
+            }
+            // The walk lists a directory after this, so it finds what the watch came too late for.
+            if let Err(err) = self
+                .backend
+                .watch(entry.path(), RecursiveMode::NonRecursive)
+            {
+                warn(&err);
+                if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
+                    return;
+                }
+                entries.skip_current_dir();
+            }
+        }
     }
 }
 
-/// Returns the watcher that notifies `changed` of every change and quits on a signal.
-pub async fn watcher(metadata: &Metadata, changed: Arc<Notify>) -> eyre::Result<Watchexec> {
-    let mut config = Config::default();
-    // Events are filtered only after they are queued, and a build writes many files at once.
-    // Without a limit, those cannot crowd out an edit.
-    config.event_channel_size = usize::MAX;
-    // Returns at once, because events and signals queue up until it does.
-    config.on_action(move |mut action| {
-        if action.signals().next().is_some() {
-            action.quit();
-        } else if action.paths().next().is_some() {
-            changed.notify_one();
-        }
-        action
-    });
-    config.on_error(|hook| {
-        eprintln!(
-            "warning: changes may be missed: {:#}",
-            eyre::Report::new(hook.error)
-        );
-    });
-    let sources = sources(metadata).await?;
-    config.pathset(sources.projects.keys().cloned());
-    config.filterer(sources);
-    Ok(Watchexec::with_config(config)?)
+fn warn(err: &notify::Error) {
+    eprintln!("warning: changes may be missed: {err}");
 }
 
 /// Finds the projects and the build output of the workspace that `metadata` describes.
@@ -135,16 +224,17 @@ async fn sources(metadata: &Metadata) -> eyre::Result<Sources> {
     .flatten()
     .map(|directory| real_path(directory.as_std_path()))
     .collect();
-
-    let (user_ignores, _) = ignore_files::from_environment(None).await;
-    // The workspace comes first, which makes it a project whatever lies around it.
-    let workspace = dunce::canonicalize(&metadata.workspace_root)?;
-    let workspace_rules = rules(&workspace, &user_ignores).await?;
+    let temporary_files = TEMPORARY_FILES
+        .iter()
+        .map(|name| Glob::new(name))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut sources = Sources {
-        projects: HashMap::from([(workspace, workspace_rules)]),
+        projects: HashMap::new(),
         build_output,
+        temporary_files: GlobSet::new(temporary_files)?,
     };
 
+    let (user_ignores, _) = ignore_files::from_environment(None).await;
     let packages = metadata
         .packages
         .iter()
@@ -154,10 +244,12 @@ async fn sources(metadata: &Metadata) -> eyre::Result<Sources> {
         .map(dunce::canonicalize)
         // Sorted, which puts a directory before those inside it.
         .collect::<std::io::Result<BTreeSet<PathBuf>>>()?;
-    for directory in packages {
+    // The workspace comes first, which makes it a project whatever lies around it.
+    let workspace = dunce::canonicalize(&metadata.workspace_root)?;
+    for directory in std::iter::once(workspace).chain(packages) {
         // The project around a package has the rules for it, unless it ignores the package.
-        if !sources.contain(&directory, Some(FileType::Dir))? {
-            let rules = rules(&directory, &user_ignores).await?;
+        if !sources.contain(&directory, true) {
+            let rules = rules(&directory, &user_ignores).await;
             sources.projects.insert(directory, rules);
         }
     }
@@ -182,22 +274,40 @@ fn real_entry(path: &Path) -> PathBuf {
     }
 }
 
-/// Returns the ignore rules of the project in `directory`.
-async fn rules(directory: &Path, user_ignores: &[IgnoreFile]) -> eyre::Result<GlobsetFilterer> {
-    let ignored_directories = IGNORED_DIRECTORIES
-        .iter()
-        // A glob matches one path, not what lies below it.
-        .flat_map(|glob| [format!("{glob}/**"), glob.to_string()]);
-    let ignores = IGNORED_FILES
-        .iter()
-        .map(ToString::to_string)
-        .chain(ignored_directories)
-        .map(|glob| (glob, None));
+/// Returns the ignore rules for `project`, which are those of the repository around it.
+///
+/// A project that its repository ignores has only the rules inside it.
+async fn rules(project: &Path, user_ignores: &[IgnoreFile]) -> IgnoreFilter {
+    let repository = project.ancestors().find(|directory| {
+        VERSION_CONTROL
+            .iter()
+            .any(|name| directory.join(name).exists())
+    });
+    if let Some(repository) = repository {
+        let rules = rules_from(repository, project, user_ignores).await;
+        if !rules.match_path_or_ancestors(project, true).is_ignore() {
+            return rules;
+        }
+    }
+    rules_from(project, project, user_ignores).await
+}
 
-    let (mut ignore_files, _) = ignore_files::from_origin(directory).await;
-    ignore_files.extend_from_slice(user_ignores);
+/// Reads the ignore files that apply to `project` from the directory `origin` on down.
+async fn rules_from(origin: &Path, project: &Path, user_ignores: &[IgnoreFile]) -> IgnoreFilter {
+    let only = [project];
+    let search =
+        IgnoreFilesFromOriginArgs::new_unchecked(origin, only, std::iter::empty::<&Path>());
+    let (ignore_files, _) = ignore_files::from_origin(search).await;
 
-    Ok(GlobsetFilterer::new(directory, [], ignores, [], ignore_files, []).await?)
+    let mut rules = IgnoreFilter::empty(origin);
+    for mut file in user_ignores.iter().cloned().chain(ignore_files) {
+        // Those of the user apply in every repository, from its top.
+        file.applies_in.get_or_insert_with(|| origin.to_path_buf());
+        if let Err(err) = rules.add_file(&file).await {
+            eprintln!("warning: failed to read {}: {err}", file.path.display());
+        }
+    }
+    rules
 }
 
 #[cfg(test)]
@@ -256,7 +366,7 @@ mod tests {
 
         let mut accepted = Vec::new();
         for name in names {
-            if sources.contain(&parent.join(name), None)? {
+            if sources.contain(&parent.join(name), false) {
                 accepted.push(*name);
             }
         }
@@ -419,6 +529,53 @@ mod tests {
                 eq(&"app/vendor/shared/src/lib.rs"),
                 eq(&"shared/src/lib.rs")
             ]
+        );
+        Ok(())
+    }
+
+    /// The rules are those of the repository, wherever in it the workspace and its dependencies are.
+    #[tokio::test]
+    async fn the_repository_around_a_project_has_its_ignore_rules() -> eyre::Result<()> {
+        let repository = app_and_shared()?;
+        std::fs::create_dir_all(repository.path().join(".git/info"))?;
+        std::fs::write(repository.path().join(".git/info/exclude"), "scratch.rs")?;
+        std::fs::write(repository.path().join(".gitignore"), "*.log\ntarget/")?;
+        std::fs::write(repository.path().join("shared/.gitignore"), "!kept.log")?;
+        std::fs::create_dir(repository.path().join("shared/target"))?;
+
+        let names = [
+            "app/run.log",
+            "app/src/scratch.rs",
+            "app/src/lib.rs",
+            "shared/run.log",
+            "shared/kept.log",
+            "shared/target/debug/shared.d",
+            "shared/src/lib.rs",
+        ];
+        assert_that!(
+            accepted(repository.path(), "target", &names).await?,
+            elements_are![
+                eq(&"app/src/lib.rs"),
+                eq(&"shared/kept.log"),
+                eq(&"shared/src/lib.rs")
+            ]
+        );
+        Ok(())
+    }
+
+    /// A dependency that the repository ignores as a whole, such as a vendored one, is still a
+    /// source.
+    #[tokio::test]
+    async fn a_path_dependency_that_its_repository_ignores_is_watched() -> eyre::Result<()> {
+        let repository = app_and_shared()?;
+        std::fs::create_dir(repository.path().join(".git"))?;
+        std::fs::write(repository.path().join(".gitignore"), "/shared")?;
+        std::fs::write(repository.path().join("shared/.gitignore"), "*.log")?;
+
+        let names = ["shared/src/lib.rs", "shared/run.log"];
+        assert_that!(
+            accepted(repository.path(), "target", &names).await?,
+            elements_are![eq(&"shared/src/lib.rs")]
         );
         Ok(())
     }
