@@ -82,25 +82,28 @@ fn open_in_browser(url: &str) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Waits until the user or the system asks the program to quit.
-///
-/// Quitting in order stops a running `cargo doc` and removes the copy of the docs.
-#[cfg(unix)]
-async fn quit_signal() -> std::io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
-        _ = hangup.recv() => {}
+cfg_select! {
+    unix => {
+        /// Waits until the user or the system asks the program to quit.
+        ///
+        /// Quitting in order stops a running `cargo doc` and removes the copy of the docs.
+        async fn quit_signal() -> std::io::Result<()> {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut hangup = signal(SignalKind::hangup())?;
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
+            }
+            Ok(())
+        }
     }
-    Ok(())
+    _ => {
+        use tokio::signal::ctrl_c as quit_signal;
+    }
 }
-
-#[cfg(not(unix))]
-use tokio::signal::ctrl_c as quit_signal;
 
 #[tokio::main]
 async fn main() -> ExitCode {

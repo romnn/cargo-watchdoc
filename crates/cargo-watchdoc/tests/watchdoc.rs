@@ -79,13 +79,12 @@ impl Drop for Watchdoc {
 }
 
 #[cfg(unix)]
-fn wait_until(condition: impl Fn() -> bool) -> eyre::Result<()> {
+fn wait_until(condition: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + BUILD_TIMEOUT;
     while !condition() {
-        eyre::ensure!(std::time::Instant::now() < deadline, "it took too long");
+        assert_that!(std::time::Instant::now(), lt(deadline));
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(())
 }
 
 /// Returns the whole response, headers included.
@@ -394,13 +393,13 @@ fn the_browser_outlives_an_interrupt() -> eyre::Result<()> {
     let docs = watchdoc.wait_for_docs()?;
     let started = project.path().join("browser-started");
     let survived = project.path().join("browser-survived");
-    wait_until(|| started.exists())?;
+    wait_until(|| started.exists());
 
     let group = format!("-{}", watchdoc.process.id());
     let interrupt = Command::new("kill").args(["-INT", "--", &group]).status()?;
     assert_that!(interrupt.success(), eq(true));
     assert_that!(watchdoc.process.wait()?.success(), eq(true));
-    wait_until(|| survived.exists())?;
+    wait_until(|| survived.exists());
     assert_that!(std::fs::read_to_string(survived)?.trim(), eq(&docs));
 
     // The copy of the docs is gone.
