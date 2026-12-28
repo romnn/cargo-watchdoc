@@ -2,9 +2,8 @@
 
 ## Unreleased
 
-- **The docs stay while they are built again and when a build fails.** The pages of the last
-  successful build are served from a copy, since cargo deletes the docs of a crate before it writes
-  them.
+- **The docs stay while they are built again and when a build fails.** Cargo deletes the docs of a
+  crate before it writes them, so the pages of the last successful build are kept in memory.
 - **Build scripts that run cargo work.** The target directory is passed to `cargo doc` as an option,
   not as a variable that such a script inherits.
 - **The ignore rules of the repository apply wherever in it the workspace is.** Its `.gitignore`

@@ -78,7 +78,6 @@ impl Drop for Watchdoc {
     }
 }
 
-#[cfg(unix)]
 fn wait_until(condition: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + BUILD_TIMEOUT;
     while !condition() {
@@ -279,10 +278,36 @@ fn a_failed_build_keeps_the_docs() -> eyre::Result<()> {
     let page = get(&docs)?;
     assert_that!(page, starts_with("HTTP/1.0 200"));
     assert_that!(page, contains_substring("It works."));
+    let without_slash = docs.trim_end_matches('/');
+    assert_that!(
+        get(without_slash)?,
+        contains_substring("location: /demo_lib/")
+    );
 
     write_docs(project.path(), "It works again.")?;
     watchdoc.wait_for_docs()?;
     assert_that!(get(&docs)?, contains_substring("It works again."));
+    Ok(())
+}
+
+/// Cargo writes the docs of both to the same place, so each build deletes the docs of the other.
+#[test]
+fn instances_with_different_arguments_run_side_by_side() -> eyre::Result<()> {
+    let project = tempfile::tempdir()?;
+    write_library(project.path(), MANIFEST, "Before.")?;
+    let instances = [
+        Watchdoc::start(project.path(), &[])?,
+        Watchdoc::start(project.path(), &["--", "--document-private-items"])?,
+    ];
+    let mut addresses = Vec::new();
+    for instance in &instances {
+        addresses.push(instance.wait_for_docs()?);
+    }
+
+    write_docs(project.path(), "After.")?;
+    for docs in &addresses {
+        wait_until(|| get(docs).is_ok_and(|page| page.contains("After.")));
+    }
     Ok(())
 }
 
