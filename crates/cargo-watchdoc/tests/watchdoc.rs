@@ -230,42 +230,55 @@ fn a_new_path_dependency_is_watched() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Cargo cannot describe the workspace while the directory of the new member is empty.
+/// Cargo cannot describe the workspace until the last file of the new member is there.
+/// Only then does it tell of the dependency outside the workspace.
 #[test]
 fn a_new_workspace_member_is_watched() -> eyre::Result<()> {
-    let workspace = tempfile::tempdir()?;
-    std::fs::write(
-        workspace.path().join("Cargo.toml"),
-        indoc! {r#"
-            [workspace]
-            members = ["crates/*"]
-            resolver = "3"
-        "#},
-    )?;
-    std::fs::write(workspace.path().join(".gitignore"), "/target\nCargo.lock")?;
+    let parent = tempfile::tempdir()?;
+    let shared = parent.path().join("shared");
     write_library(
-        &workspace.path().join("crates/demo-lib"),
-        MANIFEST,
-        "The first.",
+        &shared,
+        indoc! {r#"
+            [package]
+            name = "shared"
+            edition = "2024"
+        "#},
+        "Before the edit.",
     )?;
-    let watchdoc = Watchdoc::start(workspace.path(), &[])?;
+    let workspace = parent.path().join("workspace");
+    write_library(&workspace.join("crates/demo-lib"), MANIFEST, "The first.")?;
+    let manifest = indoc! {r#"
+        [workspace]
+        members = ["crates/*"]
+        resolver = "3"
+    "#};
+    std::fs::write(workspace.join("Cargo.toml"), manifest)?;
+    // Cargo writes these as well, and only the edits may start a build.
+    std::fs::write(workspace.join(".gitignore"), "/target\nCargo.lock")?;
+    let watchdoc = Watchdoc::start(&workspace, &[])?;
     let address = watchdoc.wait_for("Serving docs at:")?;
     watchdoc.wait_for_docs()?;
 
-    let member = workspace.path().join("crates/added");
+    let member = workspace.join("crates/added");
     std::fs::create_dir(&member)?;
     watchdoc.wait_for("error:")?;
-    write_library(
-        &member,
-        indoc! {r#"
-            [package]
-            name = "added"
-            edition = "2024"
-        "#},
-        "The second.",
-    )?;
-    let docs = format!("{address}/added/");
-    wait_until(|| get(&docs).is_ok_and(|page| page.contains("The second.")));
+    std::fs::create_dir(member.join("src"))?;
+    let manifest = indoc! {r#"
+        [package]
+        name = "added"
+        edition = "2024"
+
+        [dependencies]
+        shared = { path = "../../../shared" }
+    "#};
+    std::fs::write(member.join("Cargo.toml"), manifest)?;
+    watchdoc.wait_for("  no targets specified in the manifest")?;
+    write_docs(&member, "The second.")?;
+    let docs = format!("{address}/shared/");
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("Before the edit.")));
+
+    write_docs(&shared, "After the edit.")?;
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("After the edit.")));
     Ok(())
 }
 

@@ -124,13 +124,13 @@ async fn run(options: Options) -> eyre::Result<()> {
     let address = format!("http://{}", listener.local_addr()?);
     eprintln!("Serving docs at: {address}");
 
-    let mut watcher = watch::Watcher::new()?;
-    watcher.watch(&metadata).await?;
+    let mut watcher = watch::Watcher::new(&metadata).await?;
     let (publish, status) = tokio::sync::watch::channel(serve::Status::default());
 
     let builds = async {
         let mut open_browser = options.open.is_some();
-        let mut is_project_new = false;
+        // Whether the project can differ from what `metadata` and the watcher know.
+        let mut is_project_outdated = false;
         loop {
             let open = options.open.as_ref().and_then(Option::as_deref);
             if let Some(docs) = cargo_doc::build(&options.cargo_doc_args, &metadata, open).await? {
@@ -156,15 +156,17 @@ async fn run(options: Options) -> eyre::Result<()> {
                 eprint!("\x1b[2J\x1b[3J\x1b[H");
             }
             eprintln!("files changed, building the docs again");
-            is_project_new |= change == watch::Change::Project;
-            if is_project_new {
-                // If this fails, such as for a crate that is only half there, `cargo doc` shows why.
-                // The files that repair it may be in a directory that is not watched yet.
-                if let Ok(current) = cargo_doc::metadata(&options.cargo_doc_args).await {
+            is_project_outdated |= change == watch::Change::Project;
+            if is_project_outdated {
+                // Such as for a crate that is only half there, this can fail until a later change.
+                // Until then the project stays as it was, and `cargo doc` shows the error.
+                let update = async {
+                    let current = cargo_doc::metadata(&options.cargo_doc_args).await?;
+                    watcher.update(&current).await?;
                     metadata = current;
-                    is_project_new = false;
-                }
-                watcher.watch(&metadata).await?;
+                    eyre::Ok(())
+                };
+                is_project_outdated = update.await.is_err();
             }
         }
     };

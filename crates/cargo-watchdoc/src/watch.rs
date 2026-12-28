@@ -48,7 +48,7 @@ const WATCHES_TREES: bool = cfg!(any(windows, target_os = "macos"));
 /// decides which of them an event carries.
 /// So every path in here is a real one, and a file is looked up below the real path of its
 /// directory.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Sources {
     /// The ignore rules of every project, by its directory.
     ///
@@ -102,12 +102,12 @@ impl Sources {
     }
 }
 
-/// What a change calls for, of which the later one includes the earlier.
+/// What a change calls for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Change {
     /// The docs have to be built again.
     Source,
-    /// Other files can belong to the project now, so [`Watcher::watch`] has to look for them.
+    /// So do they, and [`Watcher::update`] has to look at the project again first.
     Project,
 }
 
@@ -119,27 +119,26 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Returns a watcher that watches nothing yet.
-    pub fn new() -> eyre::Result<Self> {
+    /// Starts to watch the workspace that `metadata` describes and its path dependencies.
+    pub async fn new(metadata: &Metadata) -> eyre::Result<Self> {
         let (sender, events) = mpsc::unbounded_channel();
         // Without the reads of every source by `cargo doc`.
         let config = notify::Config::default().with_event_kinds(EventKindMask::CORE);
-        Ok(Self {
-            sources: Sources::default(),
+        let mut watcher = Self {
+            sources: sources(metadata).await?,
             backend: RecommendedWatcher::new(sender, config)?,
             events,
-        })
+        };
+        watcher.watch_projects();
+        Ok(watcher)
     }
 
-    /// Watches the workspace that `metadata` describes and its path dependencies.
+    /// Watches the project that `metadata` describes in place of the one from before.
     ///
-    /// A change of what was watched before is not lost meanwhile.
-    pub async fn watch(&mut self, metadata: &Metadata) -> eyre::Result<()> {
+    /// If this fails, such as for a dependency that is gone again, that one stays.
+    pub async fn update(&mut self, metadata: &Metadata) -> eyre::Result<()> {
         self.sources = sources(metadata).await?;
-        let projects: Vec<PathBuf> = self.sources.projects.keys().cloned().collect();
-        for project in projects {
-            self.watch_directory(&project);
-        }
+        self.watch_projects();
         Ok(())
     }
 
@@ -164,7 +163,7 @@ impl Watcher {
             .map(|()| change)
     }
 
-    /// Waits for the next event and returns what it changes, if anything.
+    /// Waits for the next event and returns what it calls for, if anything.
     async fn next_change(&mut self) -> eyre::Result<Option<Change>> {
         let event = self.events.recv().await.ok_or_eyre("the watcher quit")?;
         let event = match event {
@@ -174,8 +173,12 @@ impl Watcher {
                 return Ok(None);
             }
         };
-        // The system dropped events, so anything can have changed.
         if event.need_rescan() {
+            // The system dropped events, so anything can have changed.
+            // A tree is still watched as a whole, while elsewhere new directories may lack a watch.
+            if !WATCHES_TREES {
+                self.watch_projects();
+            }
             return Ok(Some(Change::Project));
         }
 
@@ -188,25 +191,39 @@ impl Watcher {
             event.kind,
             EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
         );
-        let changes = event.paths.iter().filter_map(|path| {
+        let mut change = None;
+        for path in &event.paths {
             let is_directory = is_about_directory || path.is_dir();
             if !self.sources.contain(path, is_directory) {
-                return None;
+                continue;
             }
-            let is_project_file = PROJECT_FILES
-                .iter()
-                .any(|name| path.file_name().is_some_and(|file| file == *name));
-            if is_project_file || is_directory && can_add_directory {
-                Some(Change::Project)
+            let is_new_directory = is_directory && can_add_directory;
+            if is_new_directory && !WATCHES_TREES {
+                self.watch(path);
+            }
+            // A new directory can come with such files in it.
+            let is_about_project = is_new_directory
+                || PROJECT_FILES
+                    .iter()
+                    .any(|name| path.file_name().is_some_and(|file| file == *name));
+            change = change.max(Some(if is_about_project {
+                Change::Project
             } else {
-                Some(Change::Source)
-            }
-        });
-        Ok(changes.max())
+                Change::Source
+            }));
+        }
+        Ok(change)
+    }
+
+    fn watch_projects(&mut self) {
+        let projects: Vec<PathBuf> = self.sources.projects.keys().cloned().collect();
+        for project in projects {
+            self.watch(&project);
+        }
     }
 
     /// Watches `directory` and what lies below it, except for what is ignored.
-    fn watch_directory(&mut self, directory: &Path) {
+    fn watch(&mut self, directory: &Path) {
         if WATCHES_TREES {
             if let Err(err) = self.backend.watch(directory, RecursiveMode::Recursive) {
                 warn(&err);
@@ -271,10 +288,9 @@ async fn sources(metadata: &Metadata) -> eyre::Result<Sources> {
         // Only a package from a registry or a git repository has a source.
         .filter(|package| package.source.is_none())
         .filter_map(|package| package.manifest_path.parent())
-        // One can be gone since cargo described the project.
-        .filter_map(|directory| dunce::canonicalize(directory).ok())
+        .map(dunce::canonicalize)
         // Sorted, which puts a directory before those inside it.
-        .collect::<BTreeSet<PathBuf>>();
+        .collect::<std::io::Result<BTreeSet<PathBuf>>>()?;
     // The workspace comes first, which makes it a project whatever lies around it.
     let workspace = dunce::canonicalize(&metadata.workspace_root)?;
     for directory in std::iter::once(workspace).chain(packages) {
@@ -667,8 +683,7 @@ mod tests {
         std::fs::write(app.join(".gitignore"), "generated/")?;
         std::fs::create_dir(app.join("generated"))?;
         let metadata = MetadataCommand::new().current_dir(&app).exec()?;
-        let mut watcher = super::Watcher::new()?;
-        watcher.watch(&metadata).await?;
+        let mut watcher = super::Watcher::new(&metadata).await?;
 
         std::fs::remove_dir(app.join("generated"))?;
         assert_that!(watcher.next_change().await?, none());
@@ -684,12 +699,11 @@ mod tests {
         let app = parent.path().join("app");
         write_package(&app, "app", "")?;
         let metadata = MetadataCommand::new().current_dir(&app).exec()?;
-        let mut watcher = super::Watcher::new()?;
-        watcher.watch(&metadata).await?;
+        let mut watcher = super::Watcher::new(&metadata).await?;
 
         std::fs::write(app.join(".gitignore"), "notes.md")?;
         assert_that!(watcher.changed().await?, eq(super::Change::Project));
-        watcher.watch(&metadata).await?;
+        watcher.update(&metadata).await?;
         std::fs::write(app.join("notes.md"), "")?;
         assert_that!(watcher.next_change().await?, none());
         Ok(())
