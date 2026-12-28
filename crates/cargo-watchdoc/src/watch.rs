@@ -10,7 +10,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 use walkdir::WalkDir;
 
 /// The names of files that editors and tools write anywhere in a project.
@@ -103,12 +102,12 @@ impl Sources {
     }
 }
 
-/// What has changed, from the least to the most.
+/// What a change calls for, of which the later one includes the earlier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Change {
-    /// Only the content of the docs.
-    Docs,
-    /// Which files the docs can depend on, so [`Watcher::watch`] has to look for them again.
+    /// The docs have to be built again.
+    Source,
+    /// Other files can belong to the project now, so [`Watcher::watch`] has to look for them.
     Project,
 }
 
@@ -134,7 +133,7 @@ impl Watcher {
 
     /// Watches the workspace that `metadata` describes and its path dependencies.
     ///
-    /// What changes meanwhile still counts for [`Self::changed`].
+    /// A change of what was watched before is not lost meanwhile.
     pub async fn watch(&mut self, metadata: &Metadata) -> eyre::Result<()> {
         self.sources = sources(metadata).await?;
         let projects: Vec<PathBuf> = self.sources.projects.keys().cloned().collect();
@@ -152,11 +151,17 @@ impl Watcher {
             }
         };
         // Saving takes an editor several steps, which are one change.
-        let end = Instant::now() + Duration::from_millis(50);
-        while let Ok(next) = tokio::time::timeout_at(end, self.next_change()).await {
-            change = next?.unwrap_or(change).max(change);
-        }
-        Ok(change)
+        let rest = async {
+            loop {
+                if let Some(next) = self.next_change().await? {
+                    change = change.max(next);
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(50), rest)
+            .await
+            .unwrap_or(Ok(()))
+            .map(|()| change)
     }
 
     /// Waits for the next event and returns what it changes, if anything.
@@ -194,7 +199,7 @@ impl Watcher {
             if is_project_file || is_directory && can_add_directory {
                 Some(Change::Project)
             } else {
-                Some(Change::Docs)
+                Some(Change::Source)
             }
         });
         Ok(changes.max())
@@ -266,9 +271,10 @@ async fn sources(metadata: &Metadata) -> eyre::Result<Sources> {
         // Only a package from a registry or a git repository has a source.
         .filter(|package| package.source.is_none())
         .filter_map(|package| package.manifest_path.parent())
-        .map(dunce::canonicalize)
+        // One can be gone since cargo described the project.
+        .filter_map(|directory| dunce::canonicalize(directory).ok())
         // Sorted, which puts a directory before those inside it.
-        .collect::<std::io::Result<BTreeSet<PathBuf>>>()?;
+        .collect::<BTreeSet<PathBuf>>();
     // The workspace comes first, which makes it a project whatever lies around it.
     let workspace = dunce::canonicalize(&metadata.workspace_root)?;
     for directory in std::iter::once(workspace).chain(packages) {

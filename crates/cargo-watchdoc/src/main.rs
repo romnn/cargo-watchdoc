@@ -130,6 +130,7 @@ async fn run(options: Options) -> eyre::Result<()> {
 
     let builds = async {
         let mut open_browser = options.open.is_some();
+        let mut is_project_new = false;
         loop {
             let open = options.open.as_ref().and_then(Option::as_deref);
             if let Some(docs) = cargo_doc::build(&options.cargo_doc_args, &metadata, open).await? {
@@ -155,11 +156,14 @@ async fn run(options: Options) -> eyre::Result<()> {
                 eprint!("\x1b[2J\x1b[3J\x1b[H");
             }
             eprintln!("files changed, building the docs again");
-            // For a manifest that is broken, `cargo doc` shows the error.
-            if change == watch::Change::Project
-                && let Ok(changed) = cargo_doc::metadata(&options.cargo_doc_args).await
-            {
-                metadata = changed;
+            is_project_new |= change == watch::Change::Project;
+            if is_project_new {
+                // If this fails, such as for a crate that is only half there, `cargo doc` shows why.
+                // The files that repair it may be in a directory that is not watched yet.
+                if let Ok(current) = cargo_doc::metadata(&options.cargo_doc_args).await {
+                    metadata = current;
+                    is_project_new = false;
+                }
                 watcher.watch(&metadata).await?;
             }
         }
