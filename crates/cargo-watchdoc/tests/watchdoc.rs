@@ -265,12 +265,16 @@ fn the_address_is_where_cargo_wrote_the_docs() -> eyre::Result<()> {
 }
 
 /// Cargo has deleted the docs on the disk by the time the build fails.
+/// The version, which is part of how cargo names the package, changes after the start.
 #[test]
 fn a_failed_build_keeps_the_docs() -> eyre::Result<()> {
     let project = tempfile::tempdir()?;
     write_library(project.path(), MANIFEST, "It works.")?;
     let watchdoc = Watchdoc::start(project.path(), &[])?;
     let docs = watchdoc.wait_for_docs()?;
+    let manifest = project.path().join("Cargo.toml");
+    std::fs::write(manifest, format!("{MANIFEST}version = \"0.2.0\"\n"))?;
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("0.2.0")));
 
     std::fs::write(project.path().join("src/lib.rs"), "pub fn broken( {")?;
     watchdoc.wait_for("files changed")?;

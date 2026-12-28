@@ -150,10 +150,9 @@ pub async fn build(
                 continue;
             }
         };
-        let is_local = metadata
-            .packages
-            .iter()
-            .any(|package| package.id == artifact.package_id && package.source.is_none());
+        let is_local = metadata.packages.iter().any(|package| {
+            package.manifest_path == artifact.manifest_path && package.source.is_none()
+        });
         for file in artifact.filenames {
             if file.file_name() != Some("index.html") {
                 continue;
