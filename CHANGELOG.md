@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.12
+
 - **The docs of your crates stay while they are built again and when a build fails.** Cargo deletes
   them before it writes them again, so those of the last successful build are kept in memory.
 - **An open page shows when the last build failed,** so its docs are older than the sources.
