@@ -78,7 +78,6 @@ impl Drop for Watchdoc {
     }
 }
 
-#[cfg(unix)]
 fn wait_until(condition: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + BUILD_TIMEOUT;
     while !condition() {
@@ -265,13 +264,17 @@ fn the_address_is_where_cargo_wrote_the_docs() -> eyre::Result<()> {
     Ok(())
 }
 
-/// The docs of the last successful build stay while the next one runs and when it fails.
+/// Cargo has deleted the docs on the disk by the time the build fails.
+/// The version, which is part of how cargo names the package, changes after the start.
 #[test]
 fn a_failed_build_keeps_the_docs() -> eyre::Result<()> {
     let project = tempfile::tempdir()?;
     write_library(project.path(), MANIFEST, "It works.")?;
     let watchdoc = Watchdoc::start(project.path(), &[])?;
     let docs = watchdoc.wait_for_docs()?;
+    let manifest = project.path().join("Cargo.toml");
+    std::fs::write(manifest, format!("{MANIFEST}version = \"0.2.0\"\n"))?;
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("0.2.0")));
 
     std::fs::write(project.path().join("src/lib.rs"), "pub fn broken( {")?;
     watchdoc.wait_for("files changed")?;
@@ -279,10 +282,36 @@ fn a_failed_build_keeps_the_docs() -> eyre::Result<()> {
     let page = get(&docs)?;
     assert_that!(page, starts_with("HTTP/1.0 200"));
     assert_that!(page, contains_substring("It works."));
+    let without_slash = docs.trim_end_matches('/');
+    assert_that!(
+        get(without_slash)?,
+        contains_substring("location: /demo_lib/")
+    );
 
     write_docs(project.path(), "It works again.")?;
     watchdoc.wait_for_docs()?;
     assert_that!(get(&docs)?, contains_substring("It works again."));
+    Ok(())
+}
+
+/// Cargo writes the docs of both to the same place, so each build deletes the docs of the other.
+#[test]
+fn instances_with_different_arguments_run_side_by_side() -> eyre::Result<()> {
+    let project = tempfile::tempdir()?;
+    write_library(project.path(), MANIFEST, "Before.")?;
+    let instances = [
+        Watchdoc::start(project.path(), &[])?,
+        Watchdoc::start(project.path(), &["--", "--document-private-items"])?,
+    ];
+    let mut addresses = Vec::new();
+    for instance in &instances {
+        addresses.push(instance.wait_for_docs()?);
+    }
+
+    write_docs(project.path(), "After.")?;
+    for docs in &addresses {
+        wait_until(|| get(docs).is_ok_and(|page| page.contains("After.")));
+    }
     Ok(())
 }
 
@@ -401,12 +430,5 @@ fn the_browser_outlives_an_interrupt() -> eyre::Result<()> {
     assert_that!(watchdoc.process.wait()?.success(), eq(true));
     wait_until(|| survived.exists());
     assert_that!(std::fs::read_to_string(survived)?.trim(), eq(&docs));
-
-    // The copy of the docs is gone.
-    let target = std::fs::read_dir(project.path().join("target"))?;
-    let names = target
-        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    assert_that!(names, not(contains(starts_with("watchdoc-"))));
     Ok(())
 }

@@ -1,22 +1,27 @@
 //! Runs `cargo doc` and finds the docs it wrote.
 
-use crate::watch::WATCHES_TREES;
-use cargo_metadata::{Message, Metadata, MetadataCommand, Package, camino::Utf8PathBuf};
+use axum::body::Bytes;
+use cargo_metadata::{
+    Message, Metadata, MetadataCommand, Package,
+    camino::{Utf8Path, Utf8PathBuf},
+};
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 use walkdir::WalkDir;
 
 /// The docs of a successful build.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Docs {
-    /// Holds one directory per documented crate.
+    /// Cargo writes the docs here, with one directory per crate.
+    pub directory: Utf8PathBuf,
+    /// The files of the workspace and its path dependencies, by their path.
     ///
-    /// This is a copy, because cargo deletes the docs of a crate before it builds them again.
-    pub directory: Arc<TempDir>,
+    /// Cargo deletes the docs of a crate before it builds them again, and an edit only changes these.
+    pub pages: HashMap<PathBuf, Bytes>,
     /// The crate whose docs open first.
     pub landing_crate: String,
     /// Differs between any two builds, also across restarts, so a page can tell that it is outdated.
@@ -120,7 +125,7 @@ pub async fn build(
         ["human"] => ("json-render-diagnostics", format.others),
         _ => ("json-render-diagnostics", args_beside_target.clone()),
     };
-    let output = tokio::process::Command::new("cargo")
+    let mut cargo = tokio::process::Command::new("cargo")
         .args(["doc", "--message-format", message_format])
         // Cargo reads its configuration again for every build, while the watcher ignores this one.
         // As a variable, it would also reach a cargo that a build script runs.
@@ -129,32 +134,41 @@ pub async fn build(
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .wrap_err("failed to run cargo doc")?
-        .wait_with_output()
-        .await?;
-    if !output.status.success() {
-        return Ok(None);
-    }
+        .wrap_err("failed to run cargo doc")?;
+    let stdout = cargo.stdout.take().ok_or_eyre("stdout is piped")?;
+    let mut lines = BufReader::new(stdout).lines();
 
     let mut crates = Vec::new();
-    for message in Message::parse_stream(output.stdout.as_slice()) {
-        let artifact = match message? {
-            Message::CompilerArtifact(artifact) => artifact,
+    let mut pages = HashMap::new();
+    while let Some(line) = lines.next_line().await? {
+        let artifact = match serde_json::from_str(&line) {
+            Ok(Message::CompilerArtifact(artifact)) => artifact,
+            Ok(_) => continue,
             // Such as the output of `--help`.
-            Message::TextLine(line) => {
+            Err(_) => {
                 println!("{line}");
                 continue;
             }
-            _ => continue,
         };
+        let is_local = metadata.packages.iter().any(|package| {
+            package.manifest_path == artifact.manifest_path && package.source.is_none()
+        });
         for file in artifact.filenames {
-            if file.file_name() == Some("index.html") {
-                crates.push(CrateDocs {
-                    manifest_path: artifact.manifest_path.clone(),
-                    index: file,
-                });
+            if file.file_name() != Some("index.html") {
+                continue;
             }
+            if is_local && let Some(directory) = file.parent() {
+                let directory = directory.to_path_buf();
+                pages.extend(tokio::task::spawn_blocking(move || read_pages(&directory)).await?);
+            }
+            crates.push(CrateDocs {
+                manifest_path: artifact.manifest_path.clone(),
+                index: file,
+            });
         }
+    }
+    if !cargo.wait().await?.success() {
+        return Ok(None);
     }
 
     let Some(landing) = landing_crate(&crates, args, metadata, open) else {
@@ -163,13 +177,9 @@ pub async fn build(
     };
     let crate_directory = landing.index.parent().ok_or_eyre("no crate directory")?;
     let directory = crate_directory.parent().ok_or_eyre("no docs directory")?;
-    let copy = tokio::task::spawn_blocking({
-        let directory = directory.to_path_buf();
-        let target_directory = metadata.target_directory.clone();
-        move || copy(directory.as_std_path(), target_directory.as_std_path())
-    });
     Ok(Some(Docs {
-        directory: Arc::new(copy.await?.wrap_err("failed to copy the docs")?),
+        directory: directory.to_path_buf(),
+        pages,
         landing_crate: crate_directory
             .file_name()
             .ok_or_eyre("docs of a crate without a name")?
@@ -181,30 +191,21 @@ pub async fn build(
     }))
 }
 
-/// Copies `docs` into a temporary directory that no watch covers.
+/// Returns the files in the docs of a crate, by their path.
 ///
-/// A copy of many files inside a watched directory makes the system drop events, which starts the
-/// next build and so the next copy.
-/// The target directory is the better place elsewhere, since the system may keep its temporary
-/// files in memory.
-fn copy(docs: &Path, target_directory: &Path) -> eyre::Result<TempDir> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("watchdoc-");
-    let copy = if WATCHES_TREES {
-        builder.tempdir()?
-    } else {
-        builder.tempdir_in(target_directory)?
-    };
-    for entry in WalkDir::new(docs).min_depth(1) {
-        let entry = entry?;
-        let to = copy.path().join(entry.path().strip_prefix(docs)?);
-        if entry.file_type().is_dir() {
-            std::fs::create_dir(to)?;
-        } else {
-            std::fs::copy(entry.path(), to)?;
-        }
-    }
-    Ok(copy)
+/// This has to happen as soon as cargo reports the crate, because another `cargo doc` can delete
+/// them once this one ends.
+/// The server looks in the directory for a file that is already gone.
+fn read_pages(directory: &Utf8Path) -> HashMap<PathBuf, Bytes> {
+    WalkDir::new(directory)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|file| {
+            let content = std::fs::read(file.path()).ok()?;
+            Some((file.into_path(), content.into()))
+        })
+        .collect()
 }
 
 /// Picks the crate whose docs open first.

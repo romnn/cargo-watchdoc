@@ -6,6 +6,7 @@ use color_eyre::eyre;
 use std::io::IsTerminal as _;
 use std::net::Ipv4Addr;
 use std::process::{ExitCode, Stdio};
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
@@ -86,7 +87,7 @@ cfg_select! {
     unix => {
         /// Waits until the user or the system asks the program to quit.
         ///
-        /// Quitting in order stops a running `cargo doc` and removes the copy of the docs.
+        /// Quitting in order stops a running `cargo doc`.
         async fn quit_signal() -> std::io::Result<()> {
             use tokio::signal::unix::{SignalKind, signal};
             let mut interrupt = signal(SignalKind::interrupt())?;
@@ -133,7 +134,7 @@ async fn run(options: Options) -> eyre::Result<()> {
             let docs = cargo_doc::build(&options.cargo_doc_args, &metadata, open).await?;
             if let Some(docs) = docs {
                 let url = format!("{address}/{}/", docs.landing_crate);
-                publish.send_replace(Some(docs));
+                publish.send_replace(Some(Arc::new(docs)));
                 eprintln!("docs are up to date at {url}");
                 if open_browser {
                     open_browser = false;

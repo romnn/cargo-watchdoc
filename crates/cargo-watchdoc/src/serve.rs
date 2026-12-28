@@ -9,7 +9,9 @@ use axum::response::{Html, IntoResponse as _, Redirect, Response};
 use axum::routing;
 use color_eyre::eyre;
 use indoc::formatdoc;
+use percent_encoding::percent_decode_str;
 use std::io::ErrorKind;
+use std::sync::Arc;
 use tokio::sync::watch;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
@@ -26,7 +28,7 @@ pub enum Theme {
 
 #[derive(Clone)]
 struct Pages {
-    docs: watch::Receiver<Option<Docs>>,
+    docs: watch::Receiver<Option<Arc<Docs>>>,
     theme: Option<Theme>,
 }
 
@@ -67,7 +69,7 @@ impl Pages {
 }
 
 /// Returns the service for the docs that `docs` holds at the time of each request.
-pub fn router(docs: watch::Receiver<Option<Docs>>, theme: Option<Theme>) -> Router {
+pub fn router(docs: watch::Receiver<Option<Arc<Docs>>>, theme: Option<Theme>) -> Router {
     Router::new()
         .route("/_watchdoc/revision", routing::get(revision))
         .fallback(page)
@@ -95,9 +97,24 @@ async fn page(State(pages): State<Pages>, uri: Uri) -> Response {
 
 async fn docs_file(docs: &Docs, uri: Uri) -> eyre::Result<Response> {
     let is_root = uri.path() == "/";
+    let path = percent_decode_str(uri.path()).decode_utf8_lossy();
+    let mut file = docs.directory.join(path.trim_start_matches('/'));
+    let index = file.join("index.html");
+    if docs.pages.contains_key(index.as_std_path()) {
+        if !path.ends_with('/') {
+            return Ok(Redirect::temporary(&format!("{}/", uri.path())).into_response());
+        }
+        file = index;
+    }
+    if let Some(page) = docs.pages.get(file.as_std_path()) {
+        let content_type = mime_guess::from_path(&file).first_or_octet_stream();
+        let headers = [(header::CONTENT_TYPE, content_type.as_ref())];
+        return Ok((headers, page.clone()).into_response());
+    }
+
     // Leaves out the request's headers, so that the answer is always the whole file.
     let request = Request::get(uri).body(Body::empty())?;
-    match ServeDir::new(docs.directory.path()).try_call(request).await {
+    match ServeDir::new(&docs.directory).try_call(request).await {
         Ok(response) if response.status() != StatusCode::NOT_FOUND => Ok(response.map(Body::new)),
         Err(err) if !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Err(err.into())

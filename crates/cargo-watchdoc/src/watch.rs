@@ -37,7 +37,7 @@ const VERSION_CONTROL: &[&str] = &[".git", ".hg", ".svn"];
 /// Whether the system watches a directory with everything below it at once.
 ///
 /// Elsewhere, such as on Linux, each directory needs a watch of its own.
-pub const WATCHES_TREES: bool = cfg!(any(windows, target_os = "macos"));
+const WATCHES_TREES: bool = cfg!(any(windows, target_os = "macos"));
 
 /// The files the docs can depend on.
 ///
