@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use walkdir::WalkDir;
 
 /// The names of files that editors and tools write anywhere in a project.
@@ -31,6 +32,9 @@ const TEMPORARY_FILES: &[&str] = &[
     "rustc-ice-*.txt",
 ];
 
+/// The names of files that decide which files belong to the project.
+const PROJECT_FILES: &[&str] = &["Cargo.toml", ".gitignore", ".ignore"];
+
 /// The directories in which version control keeps a repository.
 const VERSION_CONTROL: &[&str] = &[".git", ".hg", ".svn"];
 
@@ -45,7 +49,7 @@ const WATCHES_TREES: bool = cfg!(any(windows, target_os = "macos"));
 /// decides which of them an event carries.
 /// So every path in here is a real one, and a file is looked up below the real path of its
 /// directory.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Sources {
     /// The ignore rules of every project, by its directory.
     ///
@@ -99,6 +103,15 @@ impl Sources {
     }
 }
 
+/// What has changed, from the least to the most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    /// Only the content of the docs.
+    Docs,
+    /// Which files the docs can depend on, so [`Watcher::watch`] has to look for them again.
+    Project,
+}
+
 /// Watches every directory with files that the docs can depend on.
 pub struct Watcher {
     sources: Sources,
@@ -107,50 +120,58 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Starts to watch the workspace that `metadata` describes and its path dependencies.
-    pub async fn new(metadata: &Metadata) -> eyre::Result<Self> {
+    /// Returns a watcher that watches nothing yet.
+    pub fn new() -> eyre::Result<Self> {
         let (sender, events) = mpsc::unbounded_channel();
         // Without the reads of every source by `cargo doc`.
         let config = notify::Config::default().with_event_kinds(EventKindMask::CORE);
-        let mut watcher = Self {
-            sources: sources(metadata).await?,
+        Ok(Self {
+            sources: Sources::default(),
             backend: RecommendedWatcher::new(sender, config)?,
             events,
-        };
-        watcher.watch_projects();
-        Ok(watcher)
+        })
+    }
+
+    /// Watches the workspace that `metadata` describes and its path dependencies.
+    ///
+    /// What changes meanwhile still counts for [`Self::changed`].
+    pub async fn watch(&mut self, metadata: &Metadata) -> eyre::Result<()> {
+        self.sources = sources(metadata).await?;
+        let projects: Vec<PathBuf> = self.sources.projects.keys().cloned().collect();
+        for project in projects {
+            self.watch_directory(&project);
+        }
+        Ok(())
     }
 
     /// Waits until a source has changed since the last call.
-    pub async fn changed(&mut self) -> eyre::Result<()> {
-        while !self.next_event_is_change().await? {}
-        // Saving takes an editor several steps, which are one change.
-        let rest = async {
-            loop {
-                self.next_event_is_change().await?;
+    pub async fn changed(&mut self) -> eyre::Result<Change> {
+        let mut change = loop {
+            if let Some(change) = self.next_change().await? {
+                break change;
             }
         };
-        tokio::time::timeout(Duration::from_millis(50), rest)
-            .await
-            .unwrap_or(Ok(()))
+        // Saving takes an editor several steps, which are one change.
+        let end = Instant::now() + Duration::from_millis(50);
+        while let Ok(next) = tokio::time::timeout_at(end, self.next_change()).await {
+            change = next?.unwrap_or(change).max(change);
+        }
+        Ok(change)
     }
 
-    async fn next_event_is_change(&mut self) -> eyre::Result<bool> {
+    /// Waits for the next event and returns what it changes, if anything.
+    async fn next_change(&mut self) -> eyre::Result<Option<Change>> {
         let event = self.events.recv().await.ok_or_eyre("the watcher quit")?;
         let event = match event {
             Ok(event) => event,
             Err(err) => {
                 warn(&err);
-                return Ok(false);
+                return Ok(None);
             }
         };
+        // The system dropped events, so anything can have changed.
         if event.need_rescan() {
-            // The system dropped events, so anything can have changed.
-            // A tree is still watched as a whole, while elsewhere new directories may lack a watch.
-            if !WATCHES_TREES {
-                self.watch_projects();
-            }
-            return Ok(true);
+            return Ok(Some(Change::Project));
         }
 
         let can_add_directory = matches!(
@@ -162,29 +183,25 @@ impl Watcher {
             event.kind,
             EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
         );
-        let mut is_change = false;
-        for path in &event.paths {
+        let changes = event.paths.iter().filter_map(|path| {
             let is_directory = is_about_directory || path.is_dir();
             if !self.sources.contain(path, is_directory) {
-                continue;
+                return None;
             }
-            is_change = true;
-            if is_directory && can_add_directory && !WATCHES_TREES {
-                self.watch(path);
+            let is_project_file = PROJECT_FILES
+                .iter()
+                .any(|name| path.file_name().is_some_and(|file| file == *name));
+            if is_project_file || is_directory && can_add_directory {
+                Some(Change::Project)
+            } else {
+                Some(Change::Docs)
             }
-        }
-        Ok(is_change)
-    }
-
-    fn watch_projects(&mut self) {
-        let projects: Vec<PathBuf> = self.sources.projects.keys().cloned().collect();
-        for project in projects {
-            self.watch(&project);
-        }
+        });
+        Ok(changes.max())
     }
 
     /// Watches `directory` and what lies below it, except for what is ignored.
-    fn watch(&mut self, directory: &Path) {
+    fn watch_directory(&mut self, directory: &Path) {
         if WATCHES_TREES {
             if let Err(err) = self.backend.watch(directory, RecursiveMode::Recursive) {
                 warn(&err);
@@ -644,12 +661,31 @@ mod tests {
         std::fs::write(app.join(".gitignore"), "generated/")?;
         std::fs::create_dir(app.join("generated"))?;
         let metadata = MetadataCommand::new().current_dir(&app).exec()?;
-        let mut watcher = super::Watcher::new(&metadata).await?;
+        let mut watcher = super::Watcher::new()?;
+        watcher.watch(&metadata).await?;
 
         std::fs::remove_dir(app.join("generated"))?;
-        assert_that!(watcher.next_event_is_change().await?, eq(false));
+        assert_that!(watcher.next_change().await?, none());
         std::fs::remove_dir_all(app.join("src"))?;
         watcher.changed().await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_new_ignore_rule_applies() -> eyre::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let app = parent.path().join("app");
+        write_package(&app, "app", "")?;
+        let metadata = MetadataCommand::new().current_dir(&app).exec()?;
+        let mut watcher = super::Watcher::new()?;
+        watcher.watch(&metadata).await?;
+
+        std::fs::write(app.join(".gitignore"), "notes.md")?;
+        assert_that!(watcher.changed().await?, eq(super::Change::Project));
+        watcher.watch(&metadata).await?;
+        std::fs::write(app.join("notes.md"), "")?;
+        assert_that!(watcher.next_change().await?, none());
         Ok(())
     }
 

@@ -119,12 +119,13 @@ async fn main() -> ExitCode {
 }
 
 async fn run(options: Options) -> eyre::Result<()> {
-    let metadata = cargo_doc::metadata(&options.cargo_doc_args)?;
+    let mut metadata = cargo_doc::metadata(&options.cargo_doc_args).await?;
     let listener = bind().await?;
     let address = format!("http://{}", listener.local_addr()?);
     eprintln!("Serving docs at: {address}");
 
-    let mut watcher = watch::Watcher::new(&metadata).await?;
+    let mut watcher = watch::Watcher::new()?;
+    watcher.watch(&metadata).await?;
     let (publish, status) = tokio::sync::watch::channel(serve::Status::default());
 
     let builds = async {
@@ -148,12 +149,19 @@ async fn run(options: Options) -> eyre::Result<()> {
                 publish.send_modify(|status| status.has_failed = true);
             }
 
-            watcher.changed().await?;
+            let change = watcher.changed().await?;
             if options.clear && std::io::stderr().is_terminal() {
                 // Clears the screen and the scrollback, and moves to the top left.
                 eprint!("\x1b[2J\x1b[3J\x1b[H");
             }
             eprintln!("files changed, building the docs again");
+            // For a manifest that is broken, `cargo doc` shows the error.
+            if change == watch::Change::Project
+                && let Ok(changed) = cargo_doc::metadata(&options.cargo_doc_args).await
+            {
+                metadata = changed;
+                watcher.watch(&metadata).await?;
+            }
         }
     };
 

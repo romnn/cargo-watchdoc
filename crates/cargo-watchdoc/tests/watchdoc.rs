@@ -196,6 +196,41 @@ fn the_docs_appear_once_a_broken_project_builds() -> eyre::Result<()> {
     Ok(())
 }
 
+/// The manifest is broken at first, and then gets a dependency that was not watched before.
+#[test]
+fn a_new_path_dependency_is_watched() -> eyre::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let shared = parent.path().join("shared");
+    write_library(
+        &shared,
+        indoc! {r#"
+            [package]
+            name = "shared"
+            edition = "2024"
+        "#},
+        "Before the edit.",
+    )?;
+    let app = parent.path().join("app");
+    write_library(&app, MANIFEST, "The app.")?;
+    let watchdoc = Watchdoc::start(&app, &[])?;
+    let address = watchdoc.wait_for("Serving docs at:")?;
+    watchdoc.wait_for_docs()?;
+
+    std::fs::write(app.join("Cargo.toml"), "[package")?;
+    watchdoc.wait_for("error:")?;
+    let dependency = indoc! {r#"
+        [dependencies]
+        shared = { path = "../shared" }
+    "#};
+    std::fs::write(app.join("Cargo.toml"), format!("{MANIFEST}{dependency}"))?;
+    let docs = format!("{address}/shared/");
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("Before the edit.")));
+
+    write_docs(&shared, "After the edit.")?;
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("After the edit.")));
+    Ok(())
+}
+
 /// Cargo decides where the docs go: here by a library name, a target directory, and a package that
 /// is not the first of the workspace. The command does not run in the project.
 #[test]
