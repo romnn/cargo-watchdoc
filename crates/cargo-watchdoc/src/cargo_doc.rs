@@ -1,10 +1,13 @@
 //! Runs `cargo doc` and finds the docs it wrote.
 
 use axum::body::Bytes;
-use cargo_metadata::{Message, Metadata, MetadataCommand, Package, camino::Utf8PathBuf};
+use cargo_metadata::{
+    Message, Metadata, MetadataCommand, Package,
+    camino::{Utf8Path, Utf8PathBuf},
+};
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
@@ -147,14 +150,17 @@ pub async fn build(
                 continue;
             }
         };
-        // An edit does not change a package from a registry or a git repository.
-        let is_local = artifact.package_id.repr.starts_with("path+");
+        let is_local = metadata
+            .packages
+            .iter()
+            .any(|package| package.id == artifact.package_id && package.source.is_none());
         for file in artifact.filenames {
             if file.file_name() != Some("index.html") {
                 continue;
             }
             if is_local && let Some(directory) = file.parent() {
-                read_pages(directory.as_std_path(), &mut pages);
+                let directory = directory.to_path_buf();
+                pages.extend(tokio::task::spawn_blocking(move || read_pages(&directory)).await?);
             }
             crates.push(CrateDocs {
                 manifest_path: artifact.manifest_path.clone(),
@@ -186,16 +192,21 @@ pub async fn build(
     }))
 }
 
-/// Adds the docs in `directory` to `pages`.
+/// Returns the files in the docs of a crate, by their path.
 ///
-/// This has to happen as soon as cargo reports the crate.
-/// Once it ends, another `cargo doc` can delete them, and whatever is gone by then is not added.
-fn read_pages(directory: &Path, pages: &mut HashMap<PathBuf, Bytes>) {
-    for file in WalkDir::new(directory).into_iter().flatten() {
-        if let Ok(content) = std::fs::read(file.path()) {
-            pages.insert(file.into_path(), content.into());
-        }
-    }
+/// This has to happen as soon as cargo reports the crate, because another `cargo doc` can delete
+/// them once this one ends.
+/// The server looks in the directory for a file that is already gone.
+fn read_pages(directory: &Utf8Path) -> HashMap<PathBuf, Bytes> {
+    WalkDir::new(directory)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|file| {
+            let content = std::fs::read(file.path()).ok()?;
+            Some((file.into_path(), content.into()))
+        })
+        .collect()
 }
 
 /// Picks the crate whose docs open first.
