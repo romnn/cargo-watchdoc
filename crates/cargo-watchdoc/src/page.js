@@ -40,11 +40,13 @@
   const reloadWhenOutdated = async () => {
     try {
       const response = await fetch("/_watchdoc/revision");
-      if (response.ok && (await response.text()) !== revision) {
-        location.reload();
-        return;
+      if (response.ok) {
+        if ((await response.text()) !== revision) {
+          location.reload();
+          return;
+        }
+        notice.hidden = response.headers.get("x-last-build") !== "failed";
       }
-      notice.hidden = response.headers.get("x-last-build") !== "failed";
     } catch {
       // The server is not running, but it may start again.
     }
