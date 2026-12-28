@@ -158,8 +158,8 @@ async fn run(options: Options) -> eyre::Result<()> {
             eprintln!("files changed, building the docs again");
             is_project_outdated |= change == watch::Change::Project;
             if is_project_outdated {
-                // Such as for a crate that is only half there, this can fail until a later change.
-                // Until then the project stays as it was, and `cargo doc` shows the error.
+                // This fails for a crate that is only half there, for which `cargo doc` shows why.
+                // The project then stays as it was, and the next change leads to another try.
                 let update = async {
                     let current = cargo_doc::metadata(&options.cargo_doc_args).await?;
                     watcher.update(&current).await?;

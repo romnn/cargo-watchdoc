@@ -116,6 +116,12 @@ const MANIFEST: &str = indoc! {r#"
     edition = "2024"
 "#};
 
+/// Ignores what cargo writes, so that only the edits of a test start a build.
+const GENERATED: &str = indoc! {"
+    /target
+    Cargo.lock
+"};
+
 /// The edit is in a path dependency outside the workspace, whose docs are served as well.
 #[test]
 fn an_edit_shows_up_in_the_served_docs() -> eyre::Result<()> {
@@ -211,8 +217,7 @@ fn a_new_path_dependency_is_watched() -> eyre::Result<()> {
     )?;
     let app = parent.path().join("app");
     write_library(&app, MANIFEST, "The app.")?;
-    // Cargo writes these as well, and only the edits may start a build.
-    std::fs::write(app.join(".gitignore"), "/target\nCargo.lock")?;
+    std::fs::write(app.join(".gitignore"), GENERATED)?;
     let watchdoc = Watchdoc::start(&app, &[])?;
     let address = watchdoc.wait_for("Serving docs at:")?;
     watchdoc.wait_for_docs()?;
@@ -253,8 +258,7 @@ fn a_new_workspace_member_is_watched() -> eyre::Result<()> {
         resolver = "3"
     "#};
     std::fs::write(workspace.join("Cargo.toml"), manifest)?;
-    // Cargo writes these as well, and only the edits may start a build.
-    std::fs::write(workspace.join(".gitignore"), "/target\nCargo.lock")?;
+    std::fs::write(workspace.join(".gitignore"), GENERATED)?;
     let watchdoc = Watchdoc::start(&workspace, &[])?;
     let address = watchdoc.wait_for("Serving docs at:")?;
     watchdoc.wait_for_docs()?;

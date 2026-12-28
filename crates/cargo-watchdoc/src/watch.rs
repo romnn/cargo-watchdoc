@@ -32,7 +32,7 @@ const TEMPORARY_FILES: &[&str] = &[
 ];
 
 /// The names of files that decide which files belong to the project.
-const PROJECT_FILES: &[&str] = &["Cargo.toml", ".gitignore", ".ignore"];
+const PROJECT_FILES: &[&str] = &["Cargo.toml", ".gitignore", ".hgignore", ".ignore"];
 
 /// The directories in which version control keeps a repository.
 const VERSION_CONTROL: &[&str] = &[".git", ".hg", ".svn"];
