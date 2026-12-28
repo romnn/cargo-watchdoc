@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::{self, Body};
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
-use axum::response::{Html, IntoResponse as _, Redirect, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing;
 use color_eyre::eyre;
 use indoc::formatdoc;
@@ -26,15 +26,24 @@ pub enum Theme {
     AutoDark,
 }
 
+/// The result of the builds so far.
+#[derive(Default)]
+pub struct Status {
+    /// The docs of the last successful build.
+    pub docs: Option<Arc<Docs>>,
+    /// Whether the last build failed.
+    pub has_failed: bool,
+}
+
 #[derive(Clone)]
 struct Pages {
-    docs: watch::Receiver<Option<Arc<Docs>>>,
+    status: watch::Receiver<Status>,
     theme: Option<Theme>,
 }
 
 impl Pages {
     async fn answer(&self, uri: Uri) -> eyre::Result<Response> {
-        let docs = self.docs.borrow().clone();
+        let docs = self.status.borrow().docs.clone();
         let response = match &docs {
             Some(docs) => docs_file(docs, uri).await?,
             None => message(
@@ -68,8 +77,8 @@ impl Pages {
     }
 }
 
-/// Returns the service for the docs that `docs` holds at the time of each request.
-pub fn router(docs: watch::Receiver<Option<Arc<Docs>>>, theme: Option<Theme>) -> Router {
+/// Returns the service for the docs that `status` holds at the time of each request.
+pub fn router(status: watch::Receiver<Status>, theme: Option<Theme>) -> Router {
     Router::new()
         .route("/_watchdoc/revision", routing::get(revision))
         .fallback(page)
@@ -78,14 +87,15 @@ pub fn router(docs: watch::Receiver<Option<Arc<Docs>>>, theme: Option<Theme>) ->
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ))
-        .with_state(Pages { docs, theme })
+        .with_state(Pages { status, theme })
 }
 
-async fn revision(State(pages): State<Pages>) -> String {
-    let docs = pages.docs.borrow();
-    docs.as_ref()
-        .map(|docs| docs.revision.clone())
-        .unwrap_or_default()
+async fn revision(State(pages): State<Pages>) -> impl IntoResponse {
+    let status = pages.status.borrow();
+    let docs = status.docs.as_ref();
+    let revision = docs.map(|docs| docs.revision.clone()).unwrap_or_default();
+    let last_build = if status.has_failed { "failed" } else { "ok" };
+    ([("x-last-build", last_build)], revision)
 }
 
 async fn page(State(pages): State<Pages>, uri: Uri) -> Response {

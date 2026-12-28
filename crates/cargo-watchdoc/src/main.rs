@@ -125,16 +125,18 @@ async fn run(options: Options) -> eyre::Result<()> {
     eprintln!("Serving docs at: {address}");
 
     let mut watcher = watch::Watcher::new(&metadata).await?;
-    let (publish, docs) = tokio::sync::watch::channel(None);
+    let (publish, status) = tokio::sync::watch::channel(serve::Status::default());
 
     let builds = async {
         let mut open_browser = options.open.is_some();
         loop {
             let open = options.open.as_ref().and_then(Option::as_deref);
-            let docs = cargo_doc::build(&options.cargo_doc_args, &metadata, open).await?;
-            if let Some(docs) = docs {
+            if let Some(docs) = cargo_doc::build(&options.cargo_doc_args, &metadata, open).await? {
                 let url = format!("{address}/{}/", docs.landing_crate);
-                publish.send_replace(Some(Arc::new(docs)));
+                publish.send_replace(serve::Status {
+                    docs: Some(Arc::new(docs)),
+                    has_failed: false,
+                });
                 eprintln!("docs are up to date at {url}");
                 if open_browser {
                     open_browser = false;
@@ -142,6 +144,8 @@ async fn run(options: Options) -> eyre::Result<()> {
                         eprintln!("warning: failed to open a browser: {err:#}");
                     }
                 }
+            } else {
+                publish.send_modify(|status| status.has_failed = true);
             }
 
             watcher.changed().await?;
@@ -156,6 +160,6 @@ async fn run(options: Options) -> eyre::Result<()> {
     tokio::select! {
         result = quit_signal() => Ok(result?),
         result = builds => result,
-        result = axum::serve(listener, serve::router(docs, options.theme)) => Ok(result?),
+        result = axum::serve(listener, serve::router(status, options.theme)) => Ok(result?),
     }
 }
