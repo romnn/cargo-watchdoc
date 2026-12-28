@@ -119,7 +119,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(options: Options) -> eyre::Result<()> {
-    let metadata = cargo_doc::metadata(&options.cargo_doc_args)?;
+    let mut metadata = cargo_doc::metadata(&options.cargo_doc_args).await?;
     let listener = bind().await?;
     let address = format!("http://{}", listener.local_addr()?);
     eprintln!("Serving docs at: {address}");
@@ -129,6 +129,8 @@ async fn run(options: Options) -> eyre::Result<()> {
 
     let builds = async {
         let mut open_browser = options.open.is_some();
+        // Whether the project can differ from what `metadata` and the watcher know.
+        let mut is_project_outdated = false;
         loop {
             let open = options.open.as_ref().and_then(Option::as_deref);
             if let Some(docs) = cargo_doc::build(&options.cargo_doc_args, &metadata, open).await? {
@@ -148,12 +150,24 @@ async fn run(options: Options) -> eyre::Result<()> {
                 publish.send_modify(|status| status.has_failed = true);
             }
 
-            watcher.changed().await?;
+            let change = watcher.changed().await?;
             if options.clear && std::io::stderr().is_terminal() {
                 // Clears the screen and the scrollback, and moves to the top left.
                 eprint!("\x1b[2J\x1b[3J\x1b[H");
             }
             eprintln!("files changed, building the docs again");
+            is_project_outdated |= change == watch::Change::Project;
+            if is_project_outdated {
+                // This fails for a crate that is only half there, for which `cargo doc` shows why.
+                // The project then stays as it was, and the next change leads to another try.
+                let update = async {
+                    let current = cargo_doc::metadata(&options.cargo_doc_args).await?;
+                    watcher.update(&current).await?;
+                    metadata = current;
+                    eyre::Ok(())
+                };
+                is_project_outdated = update.await.is_err();
+            }
         }
     };
 

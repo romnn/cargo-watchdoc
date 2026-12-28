@@ -12,6 +12,7 @@
   subdirectory too.
 - **On Linux, ignored directories are not watched.** They no longer count towards the inotify limit,
   and a directory that cannot be watched costs only itself.
+- **Changes to the project apply without a restart,** such as a new path dependency or ignore rule.
 - **Ctrl-C leaves the browser open that `--open` started.**
 
 ## v0.3.11

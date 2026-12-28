@@ -71,7 +71,7 @@ fn split_option<'a>(args: &'a [impl AsRef<str>], names: &[&str]) -> Split<'a> {
 }
 
 /// Describes the project that `cargo doc` documents when it is given `args`.
-pub fn metadata(args: &[String]) -> eyre::Result<Metadata> {
+pub async fn metadata(args: &[String]) -> eyre::Result<Metadata> {
     let mut options = Vec::new();
     for value in split_option(args, &["--manifest-path", "-m"]).values {
         options.push(format!("--manifest-path={value}"));
@@ -100,7 +100,7 @@ pub fn metadata(args: &[String]) -> eyre::Result<Metadata> {
     if let Some(directory) = split_option(args, &["--target-dir"]).values.last() {
         command.env("CARGO_TARGET_DIR", directory);
     }
-    Ok(command.exec()?)
+    Ok(tokio::task::spawn_blocking(move || command.exec()).await??)
 }
 
 /// Runs `cargo doc` with `args` and returns the docs it wrote, or `None` if there are none.

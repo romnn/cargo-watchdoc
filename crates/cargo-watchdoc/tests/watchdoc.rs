@@ -116,6 +116,12 @@ const MANIFEST: &str = indoc! {r#"
     edition = "2024"
 "#};
 
+/// Ignores what cargo writes, so that only the edits of a test start a build.
+const GENERATED: &str = indoc! {"
+    /target
+    Cargo.lock
+"};
+
 /// The edit is in a path dependency outside the workspace, whose docs are served as well.
 #[test]
 fn an_edit_shows_up_in_the_served_docs() -> eyre::Result<()> {
@@ -193,6 +199,90 @@ fn the_docs_appear_once_a_broken_project_builds() -> eyre::Result<()> {
         contains_substring("Fixed.")
     );
     assert_that!(get(&address)?, contains_substring("location: /demo_lib/"));
+    Ok(())
+}
+
+#[test]
+fn a_new_path_dependency_is_watched() -> eyre::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let shared = parent.path().join("shared");
+    write_library(
+        &shared,
+        indoc! {r#"
+            [package]
+            name = "shared"
+            edition = "2024"
+        "#},
+        "Before the edit.",
+    )?;
+    let app = parent.path().join("app");
+    write_library(&app, MANIFEST, "The app.")?;
+    std::fs::write(app.join(".gitignore"), GENERATED)?;
+    let watchdoc = Watchdoc::start(&app, &[])?;
+    let address = watchdoc.wait_for("Serving docs at:")?;
+    watchdoc.wait_for_docs()?;
+
+    let dependency = indoc! {r#"
+        [dependencies]
+        shared = { path = "../shared" }
+    "#};
+    std::fs::write(app.join("Cargo.toml"), format!("{MANIFEST}{dependency}"))?;
+    let docs = format!("{address}/shared/");
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("Before the edit.")));
+
+    write_docs(&shared, "After the edit.")?;
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("After the edit.")));
+    Ok(())
+}
+
+/// Cargo cannot describe the workspace until the last file of the new member is there.
+/// Only then does it tell of the dependency outside the workspace.
+#[test]
+fn a_new_workspace_member_is_watched() -> eyre::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let shared = parent.path().join("shared");
+    write_library(
+        &shared,
+        indoc! {r#"
+            [package]
+            name = "shared"
+            edition = "2024"
+        "#},
+        "Before the edit.",
+    )?;
+    let workspace = parent.path().join("workspace");
+    write_library(&workspace.join("crates/demo-lib"), MANIFEST, "The first.")?;
+    let manifest = indoc! {r#"
+        [workspace]
+        members = ["crates/*"]
+        resolver = "3"
+    "#};
+    std::fs::write(workspace.join("Cargo.toml"), manifest)?;
+    std::fs::write(workspace.join(".gitignore"), GENERATED)?;
+    let watchdoc = Watchdoc::start(&workspace, &[])?;
+    let address = watchdoc.wait_for("Serving docs at:")?;
+    watchdoc.wait_for_docs()?;
+
+    let member = workspace.join("crates/added");
+    std::fs::create_dir(&member)?;
+    watchdoc.wait_for("error:")?;
+    std::fs::create_dir(member.join("src"))?;
+    let manifest = indoc! {r#"
+        [package]
+        name = "added"
+        edition = "2024"
+
+        [dependencies]
+        shared = { path = "../../../shared" }
+    "#};
+    std::fs::write(member.join("Cargo.toml"), manifest)?;
+    watchdoc.wait_for("  no targets specified in the manifest")?;
+    write_docs(&member, "The second.")?;
+    let docs = format!("{address}/shared/");
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("Before the edit.")));
+
+    write_docs(&shared, "After the edit.")?;
+    wait_until(|| get(&docs).is_ok_and(|page| page.contains("After the edit.")));
     Ok(())
 }
 
