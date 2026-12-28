@@ -1,15 +1,15 @@
 //! Serves the docs of the last successful build.
 
 use crate::cargo_doc::Docs;
-use axum::Router;
 use axum::body::{self, Body};
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse as _, Redirect, Response};
-use axum::routing;
+use axum::{Json, Router, routing};
 use color_eyre::eyre;
 use indoc::formatdoc;
 use percent_encoding::percent_decode_str;
+use serde_json::json;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -26,15 +26,24 @@ pub enum Theme {
     AutoDark,
 }
 
+/// What the builds so far have led to.
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    /// The docs of the last successful build.
+    pub docs: Option<Arc<Docs>>,
+    /// Whether the last build failed, so that `docs` are older than the sources.
+    pub has_failed: bool,
+}
+
 #[derive(Clone)]
 struct Pages {
-    docs: watch::Receiver<Option<Arc<Docs>>>,
+    status: watch::Receiver<Status>,
     theme: Option<Theme>,
 }
 
 impl Pages {
     async fn answer(&self, uri: Uri) -> eyre::Result<Response> {
-        let docs = self.docs.borrow().clone();
+        let docs = self.status.borrow().docs.clone();
         let response = match &docs {
             Some(docs) => docs_file(docs, uri).await?,
             None => message(
@@ -68,24 +77,25 @@ impl Pages {
     }
 }
 
-/// Returns the service for the docs that `docs` holds at the time of each request.
-pub fn router(docs: watch::Receiver<Option<Arc<Docs>>>, theme: Option<Theme>) -> Router {
+/// Returns the service for the docs that `status` holds at the time of each request.
+pub fn router(status: watch::Receiver<Status>, theme: Option<Theme>) -> Router {
     Router::new()
-        .route("/_watchdoc/revision", routing::get(revision))
+        .route("/_watchdoc/status", routing::get(current_status))
         .fallback(page)
         // The next build may change any file, and a browser would otherwise reuse those it has.
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ))
-        .with_state(Pages { docs, theme })
+        .with_state(Pages { status, theme })
 }
 
-async fn revision(State(pages): State<Pages>) -> String {
-    let docs = pages.docs.borrow();
-    docs.as_ref()
-        .map(|docs| docs.revision.clone())
-        .unwrap_or_default()
+async fn current_status(State(pages): State<Pages>) -> Json<serde_json::Value> {
+    let status = pages.status.borrow();
+    Json(json!({
+        "revision": status.docs.as_ref().map_or("", |docs| &docs.revision),
+        "hasFailed": status.has_failed,
+    }))
 }
 
 async fn page(State(pages): State<Pages>, uri: Uri) -> Response {

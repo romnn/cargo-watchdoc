@@ -4,6 +4,7 @@
 
 - **The docs of your crates stay while they are built again and when a build fails.** Cargo deletes
   them before it writes them again, so those of the last successful build are kept in memory.
+- **An open page shows when the last build failed,** so its docs are older than the sources.
 - **Build scripts that run cargo work.** The target directory is passed to `cargo doc` as an option,
   not as a variable that such a script inherits.
 - **The ignore rules of the repository apply wherever in it the workspace is.** Its `.gitignore`
