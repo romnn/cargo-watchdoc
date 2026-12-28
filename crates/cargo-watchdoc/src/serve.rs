@@ -1,15 +1,15 @@
 //! Serves the docs of the last successful build.
 
 use crate::cargo_doc::Docs;
+use axum::Router;
 use axum::body::{self, Body};
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
-use axum::response::{Html, IntoResponse as _, Redirect, Response};
-use axum::{Json, Router, routing};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing;
 use color_eyre::eyre;
 use indoc::formatdoc;
 use percent_encoding::percent_decode_str;
-use serde_json::json;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -26,12 +26,12 @@ pub enum Theme {
     AutoDark,
 }
 
-/// What the builds so far have led to.
-#[derive(Clone, Debug, Default)]
+/// The result of the builds so far.
+#[derive(Default)]
 pub struct Status {
     /// The docs of the last successful build.
     pub docs: Option<Arc<Docs>>,
-    /// Whether the last build failed, so that `docs` are older than the sources.
+    /// Whether the last build failed.
     pub has_failed: bool,
 }
 
@@ -80,7 +80,7 @@ impl Pages {
 /// Returns the service for the docs that `status` holds at the time of each request.
 pub fn router(status: watch::Receiver<Status>, theme: Option<Theme>) -> Router {
     Router::new()
-        .route("/_watchdoc/status", routing::get(current_status))
+        .route("/_watchdoc/revision", routing::get(revision))
         .fallback(page)
         // The next build may change any file, and a browser would otherwise reuse those it has.
         .layer(SetResponseHeaderLayer::overriding(
@@ -90,12 +90,12 @@ pub fn router(status: watch::Receiver<Status>, theme: Option<Theme>) -> Router {
         .with_state(Pages { status, theme })
 }
 
-async fn current_status(State(pages): State<Pages>) -> Json<serde_json::Value> {
+async fn revision(State(pages): State<Pages>) -> impl IntoResponse {
     let status = pages.status.borrow();
-    Json(json!({
-        "revision": status.docs.as_ref().map_or("", |docs| &docs.revision),
-        "hasFailed": status.has_failed,
-    }))
+    let docs = status.docs.as_ref();
+    let revision = docs.map(|docs| docs.revision.clone()).unwrap_or_default();
+    let last_build = if status.has_failed { "failed" } else { "ok" };
+    ([("x-last-build", last_build)], revision)
 }
 
 async fn page(State(pages): State<Pages>, uri: Uri) -> Response {

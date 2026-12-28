@@ -162,15 +162,15 @@ fn an_edit_shows_up_in_the_served_docs() -> eyre::Result<()> {
         .split_once("data-revision='")
         .ok_or_eyre("no revision")?;
     let (revision, _) = revision.split_once('\'').ok_or_eyre("no revision")?;
-    let current = format!("{address}/_watchdoc/status");
-    assert_that!(get(&current)?, contains_substring(revision));
+    let current = format!("{address}/_watchdoc/revision");
+    assert_that!(get(&current)?, ends_with(revision));
 
     write_docs(&shared, "After the edit.")?;
     // A build can start while the file is still empty.
     while !get(&docs)?.contains("After the edit.") {
         watchdoc.wait_for_docs()?;
     }
-    assert_that!(get(&current)?, not(contains_substring(revision)));
+    assert_that!(get(&current)?, not(ends_with(revision)));
     Ok(())
 }
 
@@ -271,6 +271,8 @@ fn a_failed_build_keeps_the_docs() -> eyre::Result<()> {
     let project = tempfile::tempdir()?;
     write_library(project.path(), MANIFEST, "It works.")?;
     let watchdoc = Watchdoc::start(project.path(), &[])?;
+    let address = watchdoc.wait_for("Serving docs at:")?;
+    let revision = format!("{address}/_watchdoc/revision");
     let docs = watchdoc.wait_for_docs()?;
     let manifest = project.path().join("Cargo.toml");
     std::fs::write(manifest, format!("{MANIFEST}version = \"0.2.0\"\n"))?;
@@ -279,11 +281,10 @@ fn a_failed_build_keeps_the_docs() -> eyre::Result<()> {
     std::fs::write(project.path().join("src/lib.rs"), "pub fn broken( {")?;
     watchdoc.wait_for("files changed")?;
     watchdoc.wait_for("error: could not document")?;
+    wait_until(|| get(&revision).is_ok_and(|response| response.contains("x-last-build: failed")));
     let page = get(&docs)?;
     assert_that!(page, starts_with("HTTP/1.0 200"));
     assert_that!(page, contains_substring("It works."));
-    let status = docs.replace("demo_lib/", "_watchdoc/status");
-    wait_until(|| get(&status).is_ok_and(|status| status.contains(r#""hasFailed":true"#)));
     let without_slash = docs.trim_end_matches('/');
     assert_that!(
         get(without_slash)?,
@@ -293,7 +294,7 @@ fn a_failed_build_keeps_the_docs() -> eyre::Result<()> {
     write_docs(project.path(), "It works again.")?;
     watchdoc.wait_for_docs()?;
     assert_that!(get(&docs)?, contains_substring("It works again."));
-    assert_that!(get(&status)?, contains_substring(r#""hasFailed":false"#));
+    assert_that!(get(&revision)?, contains_substring("x-last-build: ok"));
     Ok(())
 }
 

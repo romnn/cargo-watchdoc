@@ -14,9 +14,8 @@
 
   const notice = document.createElement("div");
   notice.hidden = true;
-  notice.setAttribute("role", "status");
   notice.textContent = "The last build failed, so this page can be out of date. The terminal shows the error.";
-  // With the colors of rustdoc's theme, which a page without docs does not have.
+  // The colors of rustdoc's theme, or those of the browser on a page that is not by rustdoc.
   notice.style.cssText = `
     position: fixed;
     right: 1rem;
@@ -30,25 +29,26 @@
     color: var(--main-color, canvastext);
     z-index: 1000;
   `;
+  // A screen reader only tells what changes inside an element that it already knows.
+  const announcer = document.createElement("div");
+  announcer.setAttribute("role", "status");
+  announcer.append(notice);
+  addEventListener("DOMContentLoaded", () => document.body.append(announcer));
 
   // Asks in short requests, because a browser opens only six connections to a server: if every tab
   // kept one open, the next tab could not load.
-  const followStatus = async () => {
+  const reloadWhenOutdated = async () => {
     try {
-      const response = await fetch("/_watchdoc/status");
-      const status = await response.json();
-      if (status.revision !== revision) {
+      const response = await fetch("/_watchdoc/revision");
+      if (response.ok && (await response.text()) !== revision) {
         location.reload();
         return;
       }
-      notice.hidden = !status.hasFailed;
+      notice.hidden = response.headers.get("x-last-build") !== "failed";
     } catch {
       // The server is not running, but it may start again.
     }
-    setTimeout(followStatus, 500);
+    setTimeout(reloadWhenOutdated, 500);
   };
-  addEventListener("DOMContentLoaded", () => {
-    document.body.append(notice);
-    followStatus();
-  });
+  reloadWhenOutdated();
 })();
